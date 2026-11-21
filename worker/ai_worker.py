@@ -1,20 +1,26 @@
-"""Optional cloud semantic assessment worker (Gemini).
+"""Optional multi-provider AI assessment worker.
 
-Launched by the Rust host *after* the local analysis completes. It never
-replaces local analysis: it reviews a bounded set of already-detected windows,
-plus a few sampled ones, and reports semantic evidence back as JSONL events.
+Launched by the Rust host *after* the local analysis completes. Bread's
+deterministic pipeline stays the preparation layer; this worker only asks the
+selected provider to judge prepared evidence and reports normalized results as
+JSONL events.
 
 The API key is read from the first stdin line (JSON), so it is never part of a
-command line, an environment block or a file on disk. Each uploaded segment is
-deleted from Gemini before the worker moves on, and all temporary files live in
-a directory that is removed on every exit path.
+command line, an environment block or a file on disk. Each provider adapter owns
+its own protocol: Gemini keeps native video, Groq and custom endpoints use
+sampled frames or text evidence. Nothing here silently switches provider or
+falls back to local-only ranking.
+
+Entry points:
+  --request <file>     run an analysis request (provider config inside the file)
+  --session <file> --probe text|image|video   capability / connection test
+  --session <file> --models                   model discovery
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -23,8 +29,22 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from bread_worker import ai, media
-from bread_worker.gemini import GeminiClient, GeminiError, RateLimitedError
+from bread_worker import ai, evidence as evidence_builder, media
+from bread_worker.frames import extract_frames
+from bread_worker.providers import (
+    CancelledError,
+    ProviderError,
+    ProviderProfile,
+    RateLimitedError,
+    create_adapter,
+    resolve_input_mode,
+)
+from bread_worker.providers.base import (
+    INPUT_MODE_LABELS,
+    NATIVE_VIDEO,
+    SAMPLED_FRAMES,
+    TEXT_ASSISTED,
+)
 
 _lock = threading.Lock()
 
@@ -36,10 +56,6 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError):
         pass
-
-
-class Cancelled(Exception):
-    """Raised when the host asks the optional cloud step to stop."""
 
 
 def send(event_type: str, **data: Any) -> None:
@@ -105,7 +121,8 @@ def extract_segment(source: str, info: dict[str, Any], window: dict[str, Any],
     width = int(info.get("display_width") or info.get("width") or 0)
     height = int(info.get("display_height") or info.get("height") or 0)
     if width < 2 or height < 2:
-        raise media.MediaError("video_track_missing", "The recording has no usable video dimensions.")
+        raise media.MediaError("video_track_missing",
+                               "The recording has no usable video dimensions.")
     target_width = min(max(240, int(max_width)), width)
     target_height = _even(target_width * height / width)
     command = [
@@ -132,112 +149,179 @@ def _progress(index: int, total: int, fraction: float) -> int:
     return int(max(0.0, min(100.0, ((index + fraction) / total) * 100.0)))
 
 
-def assess_window(client: GeminiClient, source: str, info: dict[str, Any],
-                  window: dict[str, Any], temporary: Path, options: dict[str, Any],
+def _match_candidate(window: dict[str, Any], candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    """Describe the local candidate a window came from, when it has one."""
+    candidate_id = window.get("candidate_id")
+    for candidate in candidates or []:
+        if candidate_id is not None and candidate.get("id") == candidate_id:
+            return {
+                "description": str(candidate.get("explanation") or "")[:400],
+                "signals": list(candidate.get("signals") or []),
+            }
+    return {}
+
+
+def assess_window(adapter, mode: str, source: str, info: dict[str, Any] | None,
+                  window: dict[str, Any], transcript: list[dict[str, Any]],
+                  temporary: Path, options: dict[str, Any],
                   cancelled: threading.Event, index: int, total: int,
-                  job_id: str) -> dict[str, Any]:
-    """One request: cut -> upload -> ask -> validate -> delete remote -> clean up."""
+                  job_id: str, reasoning=None,
+                  candidates: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """One window: prepare the declared input, ask one provider, validate."""
     if cancelled.is_set():
-        raise Cancelled()
-    segment = temporary / f"window-{index:02d}.mp4"
-    remote_name = ""
-    try:
-        send("ai_progress", jobId=job_id, stage="extracting",
+        raise CancelledError()
+    provider = adapter.display_name
+    models = [adapter.model] + ([reasoning.model] if reasoning is not None else [])
+    local = _match_candidate(window, candidates or [])
+    window = {**window, "local_description": local.get("description", "")}
+
+    raw = ""
+    if mode == NATIVE_VIDEO:
+        segment = temporary / f"window-{index:02d}.mp4"
+        try:
+            send("ai_progress", jobId=job_id, stage="extracting",
+                 progress=_progress(index, total, 0.0), window=index, total=total)
+            extract_segment(source, info or {}, window, segment,
+                            int(options["segment_max_width"]))
+            if cancelled.is_set():
+                raise CancelledError()
+            send("ai_progress", jobId=job_id, stage="assessing",
+                 progress=_progress(index, total, 0.4), window=index, total=total)
+            raw = adapter.assess_video(str(segment), ai.build_prompt(window))
+        finally:
+            segment.unlink(missing_ok=True)
+    elif mode == SAMPLED_FRAMES:
+        cues = evidence_builder.transcript_cues(transcript, window)
+        count = max(1, min(int(options["frames_per_window"]),
+                           int(getattr(adapter.profile, "max_images", 3) or 3)))
+        send("ai_progress", jobId=job_id, stage="extracting_frames",
              progress=_progress(index, total, 0.0), window=index, total=total)
-        extract_segment(source, info, window, segment, int(options["segment_max_width"]))
+        frames = extract_frames(source, info or {}, window, count,
+                                int(options["segment_max_width"]))
         if cancelled.is_set():
-            raise Cancelled()
-
-        send("ai_progress", jobId=job_id, stage="uploading",
-             progress=_progress(index, total, 0.35), window=index, total=total)
-        file_info = client.upload_file(str(segment), "video/mp4", f"bread-window-{index:02d}.mp4")
-        remote_name = file_info.get("name", "")
-        file_info = client.wait_until_active(file_info)
-        file_uri = file_info.get("uri") or remote_name
-        if not file_uri:
-            raise GeminiError("Gemini did not return a usable file reference.",
-                              code="upload_failed")
-
-        if cancelled.is_set():
-            raise Cancelled()
+            raise CancelledError()
         send("ai_progress", jobId=job_id, stage="assessing",
-             progress=_progress(index, total, 0.65), window=index, total=total)
-        raw = client.assess(file_uri, "video/mp4", ai.build_prompt(window))
-        assessment = ai.parse_assessment(raw, window)
-        return {
-            "candidateId": window.get("candidate_id"),
-            "windowStartMs": int(window["start_ms"]),
-            "windowEndMs": int(window["end_ms"]),
-            "origin": window.get("origin", "candidate"),
-            "isHighlight": assessment["is_highlight"],
-            "eventType": assessment["event_type"],
-            "interestScore": assessment["interest_score"],
-            "peakMs": assessment["peak_ms"],
-            "reason": assessment["reason"],
-            "aiTitle": ai.build_title(assessment),
-            "focusX": assessment["focus_x"],
-            "focusY": assessment["focus_y"],
-            "mostlyMenu": assessment["mostly_menu"],
-            "combinedScore": ai.fuse(int(window.get("local_score", 0)), assessment, options),
-            "model": client.model,
-        }
-    finally:
-        if remote_name:
-            client.delete_file(remote_name)
-        segment.unlink(missing_ok=True)
+             progress=_progress(index, total, 0.35), window=index, total=total)
+        raw = adapter.assess_frames(frames, ai.build_frame_prompt(window, frames, cues))
+        if reasoning is not None:
+            if cancelled.is_set():
+                raise CancelledError()
+            package = evidence_builder.build(window, transcript, options)
+            send("ai_progress", jobId=job_id, stage="reasoning",
+                 progress=_progress(index, total, 0.65), window=index, total=total)
+            raw = reasoning.assess_text(
+                ai.build_reasoning_prompt(window, raw, evidence_builder.render(package))
+            )
+    else:
+        package = evidence_builder.build(window, transcript, options)
+        send("ai_progress", jobId=job_id, stage="assessing",
+             progress=_progress(index, total, 0.2), window=index, total=total)
+        raw = adapter.assess_text(evidence_builder.prompt(package))
+
+    if cancelled.is_set():
+        raise CancelledError()
+    assessment = ai.parse_assessment(raw, window)
+    item = ai.normalized_result(assessment, window, provider=provider,
+                                model=adapter.model, input_mode=mode, models=models)
+    item["combinedScore"] = ai.fuse(int(window.get("local_score", 0)), assessment, options)
+    item["windowStartMs"] = int(window["start_ms"])
+    item["windowEndMs"] = int(window["end_ms"])
+    item["candidateId"] = window.get("candidate_id")
+    item["origin"] = window.get("origin", "candidate")
+    item["localScore"] = int(window.get("local_score") or 0)
+    return item
 
 
-def _finish(job_id: str, model: str, total: int, assessed: int, failed: int, rejected: int,
-            **flags: Any) -> None:
-    send("ai_complete", jobId=job_id, assessed=assessed, failed=failed, rejected=rejected,
-         total=total, model=model, **flags)
+def _finish(job_id: str, provider: str, model: str, mode: str, models: list[str],
+            total: int, assessed: int, failed: int, rejected: int, **flags: Any) -> None:
+    send("ai_complete", jobId=job_id, assessed=assessed, failed=failed,
+         rejected=rejected, total=total, model=model, provider=provider,
+         inputMode=mode, inputModeLabel=INPUT_MODE_LABELS.get(mode, mode),
+         models=models, **flags)
 
 
-def _reject(job_id: str, window: dict[str, Any], code: str, message: str) -> None:
+def _reject(job_id: str, window: dict[str, Any], error: ProviderError | Exception,
+            provider: str, model: str, mode: str) -> None:
+    code = getattr(error, "code", "unexpected_error")
     send("ai_item", jobId=job_id, item={
         "candidateId": window.get("candidate_id"),
         "windowStartMs": int(window["start_ms"]),
         "windowEndMs": int(window["end_ms"]),
-        "rejected": True, "code": code, "message": message,
+        "origin": window.get("origin", "candidate"),
+        "rejected": True,
+        "code": code,
+        "message": str(error)[:400],
+        "provider": provider,
+        "model": model,
+        "inputMode": mode,
     })
 
 
 def run(request: dict[str, Any], api_key: str, cancelled: threading.Event,
-        client_factory=None) -> int:
+        adapter_factory=None) -> int:
     options = ai.settings({"ai": request.get("ai") or {}})
     job_id = str(request.get("jobId") or "")
+    profile = ProviderProfile.from_dict(request.get("provider"))
+    provider_label = profile.name or "The selected provider"
+    model_label = profile.model or "the selected model"
 
     if not request.get("enabled", True):
         send("error", jobId=job_id, code="cloud_disabled",
-             message="Cloud AI analysis is disabled for this analysis.")
+             message="AI analysis is turned off. Local analysis is unaffected.",
+             provider=provider_label)
         return 1
     if not api_key:
         send("error", jobId=job_id, code="missing_key",
-             message="Add your own Gemini API key in Cloud AI settings to use cloud analysis. "
-                     "Local analysis is unaffected.")
+             message=(f"No API key is stored for {provider_label}. Add one in AI "
+                      "Providers and test the connection. Local analysis is unaffected."),
+             provider=provider_label)
         return 1
 
-    source = str(request.get("source") or "")
+    adapter = reasoning = None
+    try:
+        mode = resolve_input_mode(profile, request.get("inputMode"))
+        adapter = ((adapter_factory(profile, api_key)) if adapter_factory is not None
+                   else create_adapter(profile, api_key))
+        reasoning_model = (request.get("reasoningModel") or profile.reasoning_model or "").strip()
+        if reasoning_model and mode != TEXT_ASSISTED:
+            from bread_worker.providers.base import TEXT_INPUT
+
+            if TEXT_INPUT not in profile.capabilities:
+                raise ProviderError(
+                    f"{provider_label} cannot run the contextual reasoning pass because "
+                    "text input is not configured.",
+                    code="unsupported_capability",
+                )
+            reasoning = adapter.with_model(reasoning_model)
+    except ProviderError as error:
+        send("error", jobId=job_id, code=error.code, message=str(error),
+             provider=provider_label, model=model_label)
+        return 1
+
+    transcript = request.get("transcript") or []
     windows = ai.plan_windows(request.get("candidates") or [],
                               int(request.get("durationMs") or 0), options)
-    model = str(request.get("model") or options["model"])
+    model = adapter.model
+    models = [model] + ([reasoning.model] if reasoning is not None else [])
+
     if not windows:
-        _finish(job_id, model, 0, 0, 0, 0,
+        _finish(job_id, provider_label, model, mode, models, 0, 0, 0, 0,
                 message="No candidate windows were available for review.")
         return 0
 
+    info: dict[str, Any] | None = None
     try:
-        info = media.inspect_media(source)
-        client = (client_factory or GeminiClient)(
-            api_key, model,
-            timeout_seconds=float(options["request_timeout_seconds"]),
-            max_retries=int(options["max_retries"]))
-    except (media.MediaError, GeminiError) as error:
-        send("error", jobId=job_id, code=error.code, message=str(error))
+        if mode != TEXT_ASSISTED:
+            info = media.inspect_media(str(request.get("source") or ""))
+    except media.MediaError as error:
+        send("error", jobId=job_id, code=error.code, message=str(error),
+             provider=provider_label, model=model)
         return 1
 
     total = len(windows)
-    send("ai_started", jobId=job_id, total=total, model=client.model)
+    send("ai_started", jobId=job_id, total=total, model=model,
+         provider=provider_label, inputMode=mode,
+         inputModeLabel=INPUT_MODE_LABELS.get(mode, mode), models=models)
     assessed = failed = rejected = 0
     last_error = ""
 
@@ -246,71 +330,147 @@ def run(request: dict[str, Any], api_key: str, cancelled: threading.Event,
         for index, window in enumerate(windows):
             try:
                 if cancelled.is_set():
-                    raise Cancelled()
-                item = assess_window(client, source, info, window, temporary, options,
-                                     cancelled, index, total, job_id)
+                    raise CancelledError()
+                item = assess_window(adapter, mode, str(request.get("source") or ""),
+                                     info, window, transcript, temporary, options,
+                                     cancelled, index, total, job_id,
+                                     reasoning=reasoning,
+                                     candidates=request.get("candidates") or [])
                 assessed += 1
                 send("ai_item", jobId=job_id, item=item)
-            except Cancelled:
-                _finish(job_id, client.model, total, assessed, failed, rejected,
-                        cancelled=True,
-                        message="Cloud analysis was stopped. Local results are unchanged.")
+            except CancelledError:
+                _finish(job_id, provider_label, model, mode, models, total,
+                        assessed, failed, rejected, cancelled=True,
+                        message="AI analysis was stopped. Local results are unchanged.")
                 return 2
             except RateLimitedError as error:
-                _finish(job_id, client.model, total, assessed, failed, rejected,
-                        rateLimited=True, message=str(error))
+                _finish(job_id, provider_label, model, mode, models, total,
+                        assessed, failed, rejected, rateLimited=True,
+                        message=str(error))
                 return 1
             except ai.AssessmentError as error:
                 rejected += 1
                 last_error = str(error)
-                _reject(job_id, window, error.code, str(error))
-            except GeminiError as error:
+                _reject(job_id, window, error, provider_label, model, mode)
+            except ProviderError as error:
                 failed += 1
                 last_error = str(error)
-                _reject(job_id, window, error.code, str(error))
+                _reject(job_id, window, error, provider_label, model, mode)
             except Exception as error:  # An optional step must never crash the app.
-                log(f"Unexpected cloud analysis failure: {traceback.format_exc()}")
+                log(f"Unexpected AI analysis failure: {traceback.format_exc()}")
                 failed += 1
                 last_error = str(error)
-                _reject(job_id, window, getattr(error, "code", "unexpected_error"),
-                        str(error))
+                _reject(job_id, window, error, provider_label, model, mode)
 
-    summary = "Gemini returned no usable assessments."
+    summary = f"{provider_label} returned no usable assessments."
     if last_error:
-        summary = f"Gemini could not review the selected segment: {last_error}"
-    _finish(job_id, client.model, total, assessed, failed, rejected,
-            message=None if assessed else summary)
+        summary = f"{provider_label} could not review the selected window: {last_error}"
+    _finish(job_id, provider_label, model, mode, models, total, assessed, failed,
+            rejected, message=None if assessed else summary)
     return 0
 
 
+# --------------------------------------------------------------- diagnostics
+PROBES = ("text", "image", "video")
+
+
+def _probe_adapter(session: dict[str, Any], api_key: str):
+    profile = ProviderProfile.from_dict(session.get("provider"))
+    return create_adapter(profile, api_key), profile
+
+
+def run_probe(session: dict[str, Any], api_key: str) -> int:
+    probe = str(session.get("probe") or "text").lower()
+    if probe not in PROBES:
+        send("probe", ok=False, probe=probe, code="bad_request",
+             message=f"Unknown capability test '{probe}'.")
+        return 1
+    if not api_key:
+        send("probe", ok=False, probe=probe, code="missing_key",
+             message="No API key is stored for this provider. Save a key first.")
+        return 1
+    try:
+        adapter, profile = _probe_adapter(session, api_key)
+        method = {"text": adapter.probe_text, "image": adapter.probe_image,
+                  "video": adapter.probe_video}[probe]
+        result = method()
+    except ProviderError as error:
+        send("probe", ok=False, probe=probe, code=error.code, status=error.status,
+             retryable=error.retryable, message=str(error),
+             provider=(session.get("provider") or {}).get("name") or "Provider",
+             model=(session.get("provider") or {}).get("model") or "")
+        return 1
+    payload = {"ok": True, "probe": probe,
+               "provider": profile.name, "model": adapter.model,
+               "capabilities": list(result.get("capabilities") or []),
+               "latencyMs": result.get("latencyMs"),
+               "message": result.get("message") or "The capability test succeeded."}
+    send("probe", **payload)
+    return 0
+
+
+def run_models(session: dict[str, Any], api_key: str) -> int:
+    if not api_key:
+        send("models", ok=False, code="missing_key",
+             message="No API key is stored for this provider. Save a key first.")
+        return 1
+    try:
+        adapter, profile = _probe_adapter(session, api_key)
+        models = adapter.list_models()
+    except ProviderError as error:
+        send("models", ok=False, code=error.code, status=error.status,
+             message=str(error))
+        return 1
+    send("models", ok=True, provider=profile.name, models=models)
+    return 0
+
+
+def _load_json(path: str) -> dict[str, Any]:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Bread optional cloud analysis worker")
-    parser.add_argument("--request", help="Path to the cloud analysis request JSON")
+    parser = argparse.ArgumentParser(description="Bread optional AI analysis worker")
+    parser.add_argument("--request", help="Path to the AI analysis request JSON")
+    parser.add_argument("--session", help="Path to a provider session JSON (no secrets)")
+    parser.add_argument("--probe", choices=PROBES,
+                        help="Run one capability test and exit")
+    parser.add_argument("--models", action="store_true",
+                        help="Discover the provider's model list and exit")
     parser.add_argument("--test-connection", action="store_true",
-                        help="Only verify that the stored key can reach the model")
+                        help="Alias for --probe text")
     args = parser.parse_args(argv)
 
     api_key = read_key(sys.stdin)
     cancelled = threading.Event()
     watch_for_cancel(sys.stdin, cancelled)
 
-    if args.test_connection:
-        try:
-            result = GeminiClient(api_key, os.environ.get("BREAD_AI_MODEL")).test_connection()
-        except GeminiError as error:
-            send("test", ok=False, code=error.code, message=str(error))
-            return 1
-        send("test", **result)
-        return 0
+    if args.test_connection and not args.probe:
+        args.probe = "text"
+
+    if args.probe or args.models:
+        session: dict[str, Any] = {}
+        event_type = "probe" if args.probe else "models"
+        if args.session:
+            try:
+                session = _load_json(args.session)
+            except (OSError, json.JSONDecodeError) as error:
+                send(event_type, ok=False, code="bad_request",
+                     message=f"The provider session could not be read: {error}")
+                return 1
+        if args.probe:
+            session["probe"] = args.probe
+            return run_probe(session, api_key)
+        return run_models(session, api_key)
 
     if not args.request:
-        parser.error("--request is required unless --test-connection is used")
+        parser.error("--request is required unless a probe or --models is used")
 
     try:
-        request = json.loads(Path(args.request).read_text(encoding="utf-8"))
+        request = _load_json(args.request)
     except (OSError, json.JSONDecodeError) as error:
         send("error", jobId="", code="bad_request",
-             message=f"The cloud analysis request could not be read: {error}")
+             message=f"The AI analysis request could not be read: {error}")
         return 1
 
     return run(request, api_key, cancelled)

@@ -1,4 +1,10 @@
-"""Cloud AI layer tests. No network access and no real API key are used."""
+"""AI layer tests. No network access and no real API key are used.
+
+The parsing, planning and fusion tests cover the shared normalization schema.
+The worker tests drive ``ai_worker.run`` with a fake adapter per provider kind,
+so orchestration, modes, cancellation and failure reporting are exercised
+without any real provider.
+"""
 
 from __future__ import annotations
 
@@ -17,11 +23,15 @@ sys.path.insert(0, str(ROOT / "worker"))
 
 import ai_worker
 from bread_worker import ai, media
-from bread_worker.gemini import (
-    GeminiClient,
-    GeminiError,
-    MissingKeyError,
-    RateLimitedError,
+from bread_worker.gemini import GeminiClient, GeminiError, MissingKeyError
+from bread_worker.providers.base import RateLimitedError as ProviderRateLimited
+from bread_worker.providers.base import (
+    IMAGE_INPUT,
+    NATIVE_VIDEO_INPUT,
+    STRUCTURED_JSON,
+    TEXT_INPUT,
+    ProviderError,
+    ProviderProfile,
 )
 
 ARTIFACTS = ROOT / ".test-output" / "ai"
@@ -109,6 +119,20 @@ class AssessmentParsingTests(unittest.TestCase):
         self.assertIn("Goal", title)
         self.assertIn("strong offensive play", title)
 
+    def test_normalized_result_carries_provenance(self) -> None:
+        parsed = ai.parse_assessment(valid_reply(), WINDOW)
+        item = ai.normalized_result(parsed, WINDOW, provider="Groq",
+                                    model="openai/gpt-oss-120b",
+                                    input_mode="text_assisted",
+                                    models=["openai/gpt-oss-120b"])
+        self.assertEqual(item["provider"], "Groq")
+        self.assertEqual(item["model"], "openai/gpt-oss-120b")
+        self.assertEqual(item["inputMode"], "text_assisted")
+        self.assertEqual(item["models"], ["openai/gpt-oss-120b"])
+        self.assertEqual(item["visualFocus"], {"x": 0.52, "y": 0.48})
+        self.assertEqual(item["peakOffsetSeconds"], 12.4)
+        self.assertTrue(item["assessedAt"])
+
 
 class FusionTests(unittest.TestCase):
     def test_local_score_is_untouched_without_ai(self) -> None:
@@ -162,7 +186,6 @@ class WindowPlanningTests(unittest.TestCase):
         self.assertEqual(len(windows), 1)
 
     def test_host_camel_case_candidates_keep_their_real_timestamps(self) -> None:
-        # The Rust host sends camelCase; a mistake here silently analyses 0s.
         windows = ai.plan_windows(
             [{"id": 4, "startMs": 25_000, "peakMs": 35_000, "endMs": 36_733,
               "score": 31, "signals": ["visual_activity"]}],
@@ -177,8 +200,6 @@ class WindowPlanningTests(unittest.TestCase):
         self.assertLessEqual(windows[0]["peak_ms"], 36_733)
 
     def test_flat_options_are_not_silently_replaced_by_defaults(self) -> None:
-        # plan_windows receives an already-normalised dict; re-wrapping it used
-        # to reset max_windows/sampling to the defaults.
         options = ai.settings({"ai": {"max_windows": 3, "max_sample_windows": 0}})
         self.assertEqual(options["max_windows"], 3)
         self.assertEqual(ai.settings(options)["max_windows"], 3)
@@ -194,48 +215,14 @@ class WindowPlanningTests(unittest.TestCase):
 
     def test_window_settings_are_sanitised(self) -> None:
         options = ai.settings({"ai": {"max_windows": 999, "window_seconds": -5,
-                                      "max_retries": 99}})
+                                      "max_retries": 99, "frames_per_window": 40}})
         self.assertEqual(options["max_windows"], 12)
         self.assertEqual(options["window_seconds"], 6.0)
         self.assertEqual(options["max_retries"], 6)
+        self.assertEqual(options["frames_per_window"], 8)
 
 
-class FakeClient:
-    """Deterministic stand-in for GeminiClient used by worker tests."""
-
-    def __init__(self, replies=None, *, upload_error: Exception | None = None,
-                 assess_error: Exception | None = None, delete_ok: bool = True):
-        self.model = "gemini-test"
-        self.uploaded: list[str] = []
-        self.deleted: list[str] = []
-        self.prompts: list[str] = []
-        self._replies = replies if replies is not None else [valid_reply()]
-        self._upload_error = upload_error
-        self._assess_error = assess_error
-        self._delete_ok = delete_ok
-
-    def upload_file(self, path, mime_type, display_name):
-        if self._upload_error:
-            raise self._upload_error
-        self.uploaded.append(display_name)
-        return {"name": f"files/{len(self.uploaded)}", "uri": "https://example.invalid/files/1"}
-
-    def wait_until_active(self, file_info, **_kwargs):
-        return {**file_info, "state": "ACTIVE"}
-
-    def assess(self, file_uri, mime_type, prompt):
-        self.prompts.append(prompt)
-        if self._assess_error:
-            raise self._assess_error
-        index = min(len(self.prompts) - 1, len(self._replies) - 1)
-        return self._replies[index]
-
-    def delete_file(self, name):
-        self.deleted.append(name)
-        return self._delete_ok
-
-
-class ClientBehaviourTests(unittest.TestCase):
+class GeminiClientTests(unittest.TestCase):
     def test_key_is_never_placed_in_the_url_or_repr(self) -> None:
         seen: list[str] = []
 
@@ -280,6 +267,8 @@ class ClientBehaviourTests(unittest.TestCase):
         def transport(method, url, headers, body):
             return 429, {}, b'{"error":{"message":"quota exceeded for free tier"}}'
 
+        from bread_worker.gemini import RateLimitedError
+
         client = GeminiClient("k", transport=transport, max_retries=3, sleep=lambda _s: None)
         with self.assertRaises(RateLimitedError):
             client.assess("uri", "video/mp4", "prompt")
@@ -322,60 +311,72 @@ class ClientBehaviourTests(unittest.TestCase):
         client = GeminiClient("k", transport=transport, max_retries=0, sleep=lambda _s: None)
         self.assertFalse(client.delete_file("files/abc"))
 
+    def test_model_list_is_parsed(self) -> None:
+        def transport(method, url, headers, body):
+            return 200, {}, b'{"models":[{"name":"models/gemini-3.8-flash"}]}'
 
-class EntryPointTests(unittest.TestCase):
-    """The script itself must run: a missing `__main__` guard once hid every fix."""
+        client = GeminiClient("k", transport=transport)
+        self.assertEqual(client.list_models(), ["gemini-3.8-flash"])
 
-    def test_script_starts_reads_the_key_and_reports_a_bad_request(self) -> None:
-        process = subprocess.Popen(
-            [sys.executable, str(ROOT / "worker" / "ai_worker.py"),
-             "--request", str(ARTIFACTS / "missing-request.json")],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8",
-        )
-        try:
-            stdout, _ = process.communicate(json.dumps({"apiKey": "k"}) + "\n", timeout=60)
-        finally:
-            process.kill()
-        events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
-        self.assertEqual(process.returncode, 1)
-        self.assertEqual(events[0]["code"], "bad_request")
 
-    def test_test_connection_mode_emits_the_client_result_once(self) -> None:
-        # Regression: add_missing_argument() once sent `ok=True` twice, so every
-        # real "Test connection" crashed inside the worker and looked like a
-        # network timeout to the user.
-        events: list[dict] = []
-        original_client = ai_worker.GeminiClient
-        original_send = ai_worker.send
-        original_stdin = sys.stdin
-        original_watch = ai_worker.watch_for_cancel
+PROFILE = {
+    "id": "profile-test",
+    "name": "Test Provider",
+    "kind": "custom",
+    "base_url": "https://api.example.test/v1",
+    "model": "test-model",
+    "capabilities": [TEXT_INPUT, IMAGE_INPUT, NATIVE_VIDEO_INPUT, STRUCTURED_JSON],
+    "maxImages": 3,
+}
 
-        class FakeClient:
-            def __init__(self, *_args, **_kwargs) -> None:
-                self.model = "gemini-3.8-flash"
 
-            def test_connection(self) -> dict:
-                return {"ok": True, "model": self.model,
-                        "displayName": "Gemini 3.8 Flash", "latencyMs": 42}
+class FakeAdapter:
+    """Deterministic stand-in for a real provider adapter."""
 
-        try:
-            ai_worker.GeminiClient = FakeClient
-            ai_worker.send = lambda event_type, **data: events.append(
-                {"type": event_type, **data})
-            ai_worker.watch_for_cancel = lambda *_args: None
-            sys.stdin = io.StringIO('{"apiKey": "k"}\n')
-            code = ai_worker.main(["--test-connection"])
-        finally:
-            ai_worker.GeminiClient = original_client
-            ai_worker.send = original_send
-            ai_worker.watch_for_cancel = original_watch
-            sys.stdin = original_stdin
+    def __init__(self, replies=None, *, provider="Test Provider", model="test-model",
+                 error: Exception | None = None, frame_error: Exception | None = None,
+                 video_error: Exception | None = None, capabilities=None):
+        self.profile = ProviderProfile.from_dict(
+            {**PROFILE, "capabilities": capabilities or PROFILE["capabilities"]})
+        self.display_name = provider
+        self.model = model
+        self.text_calls: list[str] = []
+        self.frame_calls: list[tuple[int, str]] = []
+        self.video_calls: list[str] = []
+        self.models_used: list[str] = []
+        self._replies = replies if replies is not None else [valid_reply()]
+        self._error = error
+        self._frame_error = frame_error
+        self._video_error = video_error
 
-        self.assertEqual(code, 0)
-        self.assertEqual(len(events), 1)
-        self.assertTrue(events[0]["ok"])
-        self.assertEqual(events[0]["latencyMs"], 42)
+    def _reply(self):
+        index = min(len(self.text_calls) + len(self.frame_calls) - 1,
+                    len(self._replies) - 1)
+        return self._replies[max(0, index)]
+
+    def assess_text(self, prompt: str) -> str:
+        self.text_calls.append(prompt)
+        if self._error:
+            raise self._error
+        return self._reply()
+
+    def assess_frames(self, frames, prompt: str) -> str:
+        self.frame_calls.append((len(frames), prompt))
+        if self._frame_error:
+            raise self._frame_error
+        return self._reply()
+
+    def assess_video(self, path: str, prompt: str) -> str:
+        self.video_calls.append(prompt)
+        if self._video_error:
+            raise self._video_error
+        return self._reply()
+
+    def with_model(self, model: str):
+        clone = FakeAdapter(self._replies, provider=self.display_name, model=model)
+        clone.text_calls = self.text_calls
+        clone.models_used = self.models_used
+        return clone
 
 
 class WorkerTests(unittest.TestCase):
@@ -383,12 +384,13 @@ class WorkerTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         ARTIFACTS.mkdir(parents=True, exist_ok=True)
         cls.source = ARTIFACTS / "segment-source.mp4"
-        run_ffmpeg([
-            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=40",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=40",
-            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-shortest", str(cls.source),
-        ])
+        if not cls.source.is_file():
+            run_ffmpeg([
+                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=40",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=40",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest", str(cls.source),
+            ])
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -399,9 +401,13 @@ class WorkerTests(unittest.TestCase):
             "jobId": "job-ai-test",
             "source": str(self.source),
             "durationMs": 40_000,
-            "model": "gemini-3.8-flash",
+            "provider": PROFILE,
+            "inputMode": "text_assisted",
             "ai": {"max_windows": 1, "max_sample_windows": 0, "window_seconds": 10,
-                   "segment_seconds": 12},
+                   "segment_seconds": 12, "frames_per_window": 3},
+            "transcript": [
+                {"start_seconds": 5.0, "end_seconds": 8.0, "text": "no way, that was insane"},
+            ],
             "candidates": [{"id": 3, "start_ms": 5_000, "peak_ms": 12_000,
                             "end_ms": 20_000, "score": 55, "signals": ["visual_activity"]}],
         }
@@ -410,9 +416,9 @@ class WorkerTests(unittest.TestCase):
 
     def run_worker(self, request, key="test-key", client=None, cancelled=None):
         cancelled = cancelled or threading.Event()
-        factory = (lambda *_args, **_kwargs: client) if client is not None else None
+        factory = (lambda profile, api_key: client) if client is not None else None
         with self._capture() as events:
-            code = ai_worker.run(request, key, cancelled, client_factory=factory)
+            code = ai_worker.run(request, key, cancelled, adapter_factory=factory)
         return code, events
 
     class _capture:
@@ -430,81 +436,148 @@ class WorkerTests(unittest.TestCase):
             ai_worker.send = self.original
             return False
 
-    def test_successful_window_emits_evidence_and_cleans_up(self) -> None:
-        client = FakeClient()
+    def test_text_assisted_run_normalizes_evidence_and_provenance(self) -> None:
+        client = FakeAdapter()
         code, events = self.run_worker(self.request(), client=client)
         self.assertEqual(code, 0)
         item = next(event for event in events if event["type"] == "ai_item")["item"]
         self.assertEqual(item["candidateId"], 3)
         self.assertTrue(item["isHighlight"])
         self.assertEqual(item["eventType"], "goal")
-        self.assertIn("Goal", item["aiTitle"])
+        self.assertEqual(item["provider"], "Test Provider")
+        self.assertEqual(item["model"], "test-model")
+        self.assertEqual(item["inputMode"], "text_assisted")
         self.assertGreater(item["combinedScore"], 0)
-        self.assertEqual(client.deleted, ["files/1"])
-        self.assertTrue(any(event["type"] == "ai_complete" for event in events))
-        self.assertIn("gaming highlight", client.prompts[0])
-        # The Rust host drops (and fails) the run on any event without its job
-        # id; progress events once omitted it, so real runs died immediately.
-        self.assertTrue(events)
+        self.assertGreaterEqual(item["peakMs"], item["windowStartMs"])
+        self.assertLessEqual(item["peakMs"], item["windowEndMs"])
+        self.assertTrue(item["reason"])
+        self.assertEqual(client.frame_calls, [])
+        self.assertEqual(client.video_calls, [])
+        # Text-assisted prompts must state that the model cannot see the video.
+        self.assertIn("cannot see or hear", client.text_calls[0])
+        self.assertIn("insane", client.text_calls[0])
         for event in events:
             self.assertEqual(event.get("jobId"), "job-ai-test", event)
+        started = next(event for event in events if event["type"] == "ai_started")
+        self.assertEqual(started["inputModeLabel"], "Text-assisted analysis")
+        self.assertEqual(started["provider"], "Test Provider")
 
-    def test_upload_failure_leaves_no_remote_or_temporary_file(self) -> None:
-        client = FakeClient(upload_error=GeminiError("upload broke", code="upload_failed"))
-        code, events = self.run_worker(self.request(), client=client)
-        item = next(event for event in events if event["type"] == "ai_item")["item"]
-        self.assertTrue(item["rejected"])
-        self.assertEqual(item["code"], "upload_failed")
-        self.assertEqual(client.deleted, [])
-        self.assertEqual(list(ARTIFACTS.glob("window-*.mp4")), [])
+    def test_sampled_frame_run_sends_bounded_frames(self) -> None:
+        client = FakeAdapter()
+        code, events = self.run_worker(self.request(inputMode="sampled_frames"), client=client)
         self.assertEqual(code, 0)
+        item = next(event for event in events if event["type"] == "ai_item")["item"]
+        self.assertEqual(item["inputMode"], "sampled_frames")
+        self.assertEqual(len(client.frame_calls), 1)
+        count, prompt = client.frame_calls[0]
+        self.assertEqual(count, 3)
+        self.assertIn("still frames", prompt)
+        self.assertIn("not continuous video", prompt)
+        self.assertEqual(client.text_calls, [])
 
-    def test_assessment_cleanup_still_happens_on_failure(self) -> None:
-        client = FakeClient(assess_error=GeminiError("model failed", code="http_error"))
-        _, events = self.run_worker(self.request(), client=client)
-        self.assertEqual(client.deleted, ["files/1"])
-        self.assertTrue(next(e for e in events if e["type"] == "ai_item")["item"]["rejected"])
-        complete = next(e for e in events if e["type"] == "ai_complete")
-        self.assertIn("model failed", complete["message"])
+    def test_native_video_run_cuts_a_segment_and_uploads_it(self) -> None:
+        client = FakeAdapter()
+        code, events = self.run_worker(self.request(inputMode="native_video"), client=client)
+        self.assertEqual(code, 0)
+        item = next(event for event in events if event["type"] == "ai_item")["item"]
+        self.assertEqual(item["inputMode"], "native_video")
+        self.assertEqual(len(client.video_calls), 1)
+        self.assertEqual(list(ARTIFACTS.glob("window-*.mp4")), [])
+
+    def test_combined_vision_then_reasoning_uses_both_models(self) -> None:
+        client = FakeAdapter()
+        code, events = self.run_worker(
+            self.request(inputMode="sampled_frames",
+                         reasoningModel="openai/gpt-oss-120b"),
+            client=client,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(client.frame_calls), 1)
+        self.assertEqual(len(client.text_calls), 1)
+        self.assertIn("Visual observation", client.text_calls[0])
+        item = next(event for event in events if event["type"] == "ai_item")["item"]
+        self.assertEqual(item["models"], ["test-model", "openai/gpt-oss-120b"])
 
     def test_invalid_json_is_recorded_as_a_rejection(self) -> None:
-        client = FakeClient(replies=["this is not json"])
+        client = FakeAdapter(replies=["this is not json"])
         _, events = self.run_worker(self.request(), client=client)
         item = next(event for event in events if event["type"] == "ai_item")["item"]
+        self.assertTrue(item["rejected"])
         self.assertEqual(item["code"], "invalid_json")
-        self.assertEqual(client.deleted, ["files/1"])
+        self.assertEqual(item["provider"], "Test Provider")
+        complete = next(event for event in events if event["type"] == "ai_complete")
+        self.assertEqual(complete["assessed"], 0)
 
-    def test_rate_limit_stops_early_without_failing_the_batch(self) -> None:
-        client = FakeClient(assess_error=RateLimitedError("quota used up"))
+    def test_provider_failure_is_reported_without_a_silent_fallback(self) -> None:
+        client = FakeAdapter(error=ProviderError("provider rejected the request",
+                                                 code="http_error", status=500))
+        code, events = self.run_worker(self.request(), client=client)
+        self.assertEqual(code, 0)
+        item = next(event for event in events if event["type"] == "ai_item")["item"]
+        self.assertTrue(item["rejected"])
+        self.assertEqual(item["code"], "http_error")
+        self.assertIn("provider rejected", item["message"])
+        # Text was requested explicitly: no image or video fallback may happen.
+        self.assertEqual(client.frame_calls, [])
+        self.assertEqual(client.video_calls, [])
+        complete = next(event for event in events if event["type"] == "ai_complete")
+        self.assertEqual(complete["assessed"], 0)
+        self.assertIn("Test Provider", complete["message"])
+
+    def test_asking_for_frames_without_image_capability_fails_before_requests(self) -> None:
+        client = FakeAdapter(capabilities=[TEXT_INPUT, STRUCTURED_JSON])
+        code, events = self.run_worker(
+            self.request(inputMode="sampled_frames",
+                         provider={**PROFILE, "capabilities": [TEXT_INPUT,
+                                                               STRUCTURED_JSON]}),
+            client=client,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(events[-1]["code"], "unsupported_capability")
+        self.assertEqual(client.frame_calls, [])
+
+    def test_rate_limit_stops_early_and_is_flagged(self) -> None:
+        client = FakeAdapter(error=ProviderRateLimited("quota used up"))
         code, events = self.run_worker(self.request(), client=client)
         complete = next(event for event in events if event["type"] == "ai_complete")
         self.assertTrue(complete["rateLimited"])
         self.assertEqual(code, 1)
-        self.assertEqual(client.deleted, ["files/1"])
 
-    def test_missing_key_reports_missing_key(self) -> None:
+    def test_missing_key_reports_the_provider(self) -> None:
         code, events = self.run_worker(self.request(), key="")
         self.assertEqual(code, 1)
         self.assertEqual(events[-1]["code"], "missing_key")
+        self.assertIn("Test Provider", events[-1]["message"])
+
+    def test_disabled_analysis_never_runs_a_provider(self) -> None:
+        client = FakeAdapter()
+        code, events = self.run_worker(self.request(enabled=False), client=client)
+        self.assertEqual(code, 1)
+        self.assertEqual(events[-1]["code"], "cloud_disabled")
+        self.assertEqual(client.text_calls, [])
 
     def test_cancellation_emits_no_assessment(self) -> None:
         cancelled = threading.Event()
         cancelled.set()
-        client = FakeClient()
+        client = FakeAdapter()
         code, events = self.run_worker(self.request(), client=client, cancelled=cancelled)
         self.assertEqual(code, 2)
         self.assertFalse(any(event["type"] == "ai_item" for event in events))
-        self.assertEqual(client.uploaded, [])
+        self.assertEqual(client.text_calls, [])
         complete = next(event for event in events if event["type"] == "ai_complete")
         self.assertTrue(complete["cancelled"])
 
-    def test_no_candidates_still_completes_cleanly(self) -> None:
+    def test_no_candidates_completes_without_requests(self) -> None:
+        client = FakeAdapter()
         code, events = self.run_worker(
-            self.request(candidates=[], ai={"max_windows": 2, "max_sample_windows": 0}),
-            client=FakeClient(),
+            self.request(candidates=[], ai={"max_windows": 2,
+                                            "max_sample_windows": 0}),
+            client=client,
         )
         self.assertEqual(code, 0)
-        self.assertTrue(any(event["type"] == "ai_complete" for event in events))
+        self.assertEqual(client.text_calls, [])
+        complete = next(event for event in events if event["type"] == "ai_complete")
+        self.assertEqual(complete["total"], 0)
 
     def test_segment_extraction_produces_a_playable_mp4(self) -> None:
         info = media.inspect_media(str(self.source))
@@ -517,6 +590,57 @@ class WorkerTests(unittest.TestCase):
             self.assertLessEqual(probed["display_width"], 480)
             self.assertTrue(probed["has_audio"])
             self.assertAlmostEqual(probed["duration_seconds"], 6.0, delta=0.4)
+
+
+class DiagnosticEntryPointTests(unittest.TestCase):
+    def _run(self, arguments: list[str], key: str = "SECRET-KEY-VALUE-1234567890"):
+        process = subprocess.Popen(
+            [sys.executable, str(ROOT / "worker" / "ai_worker.py"), *arguments],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8",
+        )
+        try:
+            stdout, stderr = process.communicate(json.dumps({"apiKey": key}) + "\n",
+                                                 timeout=60)
+        finally:
+            process.kill()
+        return process.returncode, stdout, stderr
+
+    def test_missing_request_file_reports_a_bad_request(self) -> None:
+        code, stdout, stderr = self._run(["--request", str(ARTIFACTS / "missing.json")])
+        events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+        self.assertEqual(code, 1)
+        self.assertEqual(events[0]["code"], "bad_request")
+        self.assertNotIn("SECRET-KEY-VALUE-1234567890", stdout + stderr)
+
+    def test_probe_without_a_provider_reports_configuration_cleanly(self) -> None:
+        code, stdout, stderr = self._run(["--probe", "text"])
+        events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+        self.assertEqual(code, 1)
+        self.assertFalse(events[0]["ok"])
+        self.assertIn("base URL", events[0]["message"])
+        self.assertNotIn("SECRET-KEY-VALUE-1234567890", stdout + stderr)
+
+    def test_probe_without_a_key_is_reported_without_leaking_stdin(self) -> None:
+        process = subprocess.Popen(
+            [sys.executable, str(ROOT / "worker" / "ai_worker.py"), "--probe", "text"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8",
+        )
+        try:
+            stdout, stderr = process.communicate("", timeout=60)
+        finally:
+            process.kill()
+        events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+        self.assertEqual(events[0]["code"], "missing_key")
+        self.assertNotIn("Traceback", stderr)
+
+    def test_models_without_a_session_is_a_clean_error(self) -> None:
+        code, stdout, _ = self._run(["--models"])
+        events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+        self.assertEqual(code, 1)
+        self.assertEqual(events[0]["type"], "models")
+        self.assertFalse(events[0]["ok"])
 
 
 if __name__ == "__main__":

@@ -34,6 +34,9 @@ export type Candidate = {
   aiFocusX?: number | null;
   aiFocusY?: number | null;
   combinedScore?: number | null;
+  aiProvider?: string | null;
+  aiModel?: string | null;
+  aiIsHighlight?: boolean | null;
 };
 
 export type HistoryEntry = {
@@ -51,6 +54,8 @@ export type HistoryEntry = {
   aiModel?: string | null;
   aiWindows?: number;
   aiMessage?: string | null;
+  aiProvider?: string | null;
+  aiInputMode?: string | null;
   candidates: Candidate[];
 };
 
@@ -136,22 +141,77 @@ export type StartExportResult = {
   exports: ExportRecord[];
 };
 
-export type AiSettings = {
-  enabled: boolean;
+export type AiProviderKind = "gemini" | "groq" | "custom";
+
+export type AiProviderProfile = {
+  id: string;
+  name: string;
+  kind: AiProviderKind;
+  baseUrl: string;
   model: string;
-  maxWindows: number;
-  consentAccepted: boolean;
+  protocol: string;
+  capabilities: string[];
+  verifiedCapabilities: string[];
+  maxImages: number;
+  reasoningModel: string | null;
+  inputMode: string;
+  status: string;
+  lastTestedAt: string | null;
+  lastError: string | null;
   hasKey: boolean;
-  status: "disabled" | "missing_key" | "ready" | "running" | string;
-  supportedModels: string[];
-  privacyNote: string;
 };
 
-export type AiConnectionResult = {
+export type AiCatalogModel = {
+  id: string;
+  capabilities: string[];
+  maxImages: number;
+  note: string;
+};
+
+export type AiCatalogKind = {
+  kind: AiProviderKind;
+  label: string;
+  protocols: string[];
+  baseUrl: string;
+  capabilities: string[];
+  models: AiCatalogModel[];
+  documentation: string | null;
+};
+
+export type AiCatalog = {
+  capabilities: Record<string, string>;
+  kinds: AiCatalogKind[];
+  inputModes: Record<string, { label: string; requires: string }>;
+};
+
+export type AiState = {
+  profiles: AiProviderProfile[];
+  activeId: string | null;
+  enabled: boolean;
+  maxWindows: number;
+  framesPerWindow: number;
+  consentAccepted: boolean;
+  consentProvider: string | null;
+  privacyNote: string;
+  privacyProvider: string | null;
+  privacyMode: string | null;
+  privacySends: string[];
+  privacyDocumentation: string | null;
+  catalog: AiCatalog;
+  ready: boolean;
+  readyReason: string | null;
+};
+
+export type AiProbeResult = {
   ok: boolean;
+  probe: string;
+  provider: string;
   model: string;
   message: string;
   latencyMs: number | null;
+  capabilities: string[];
+  status: string;
+  code: string | null;
 };
 
 export type AiAssessmentItem = {
@@ -170,6 +230,12 @@ export type AiAssessmentItem = {
   mostlyMenu: boolean | null;
   combinedScore: number;
   model: string;
+  provider?: string;
+  inputMode?: string;
+  models?: string[];
+  peakOffsetSeconds?: number | null;
+  visualFocus?: { x: number; y: number } | null;
+  assessedAt?: string;
   rejected?: boolean;
   code?: string;
   message?: string;
@@ -189,4 +255,8 @@ export type AiEvent = {
   stage?: string;
   progress?: number;
   item?: AiAssessmentItem;
+  provider?: string;
+  inputMode?: string;
+  inputModeLabel?: string;
+  models?: string[];
 };

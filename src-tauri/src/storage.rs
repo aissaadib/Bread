@@ -9,6 +9,7 @@ const INITIAL_SCHEMA: &str = include_str!("../migrations/001_initial.sql");
 const CLIP_EXPORT_SCHEMA: &str = include_str!("../migrations/002_clip_exports.sql");
 const SHORTFORM_EXPORT_SCHEMA: &str = include_str!("../migrations/003_shortform_exports.sql");
 const AI_ANALYSIS_SCHEMA: &str = include_str!("../migrations/004_ai_analysis.sql");
+const AI_PROVIDERS_SCHEMA: &str = include_str!("../migrations/005_ai_providers.sql");
 
 pub(crate) struct Database {
     connection: Connection,
@@ -31,6 +32,8 @@ pub struct HistoryEntry {
     pub ai_model: Option<String>,
     pub ai_windows: u32,
     pub ai_message: Option<String>,
+    pub ai_provider: Option<String>,
+    pub ai_input_mode: Option<String>,
     pub candidates: Vec<HistoryCandidate>,
 }
 
@@ -56,6 +59,9 @@ pub struct HistoryCandidate {
     pub ai_focus_x: Option<f64>,
     pub ai_focus_y: Option<f64>,
     pub combined_score: Option<u8>,
+    pub ai_provider: Option<String>,
+    pub ai_model: Option<String>,
+    pub ai_is_highlight: Option<bool>,
 }
 
 #[derive(Clone, Serialize)]
@@ -137,7 +143,11 @@ impl Database {
             connection.execute_batch(AI_ANALYSIS_SCHEMA).map_err(db_error)?;
             version = 4;
         }
-        if version > 4 {
+        if version == 4 {
+            connection.execute_batch(AI_PROVIDERS_SCHEMA).map_err(db_error)?;
+            version = 5;
+        }
+        if version > 5 {
             return Err(format!("Database version {version} is newer than this Bread build."));
         }
         connection.execute(
@@ -266,7 +276,8 @@ impl Database {
     pub(crate) fn history(&self) -> Result<Vec<HistoryEntry>, String> {
         let mut statement = self.connection.prepare(
             "SELECT j.id,s.name,s.path,j.status,j.stage,j.progress,j.created_at,j.error_message,j.notices_json,\
-             j.ai_status,j.ai_error,j.ai_model,j.ai_windows,j.ai_message \
+             j.ai_status,j.ai_error,j.ai_model,j.ai_windows,j.ai_message,\
+             j.ai_provider,j.ai_input_mode \
              FROM jobs j JOIN sources s ON s.id=j.source_id ORDER BY j.created_at DESC LIMIT 50",
         ).map_err(db_error)?;
         let entries = statement.query_map([], |row| {
@@ -278,6 +289,7 @@ impl Database {
                 created_at: row.get(6)?, error_message: row.get(7)?, notices,
                 ai_status: row.get(9)?, ai_error: row.get(10)?, ai_model: row.get(11)?,
                 ai_windows: row.get::<_, i64>(12)?.max(0) as u32, ai_message: row.get(13)?,
+                ai_provider: row.get(14)?, ai_input_mode: row.get(15)?,
                 candidates: Vec::new(),
             })
         }).map_err(db_error)?;
@@ -293,7 +305,8 @@ impl Database {
     pub(crate) fn candidates(&self, job_id: &str) -> Result<Vec<HistoryCandidate>, String> {
         let mut statement = self.connection.prepare(
             "SELECT id,start_ms,peak_ms,end_ms,score,signals_json,explanation,title,title_source,clip_path,\
-             origin,ai_title,ai_event_type,ai_reason,ai_score,ai_peak_ms,ai_focus_x,ai_focus_y,combined_score \
+             origin,ai_title,ai_event_type,ai_reason,ai_score,ai_peak_ms,ai_focus_x,ai_focus_y,combined_score,\
+             ai_provider,ai_model,ai_is_highlight \
              FROM candidates WHERE job_id=?1 ORDER BY start_ms",
         ).map_err(db_error)?;
         let rows = statement.query_map([job_id], |row| {
@@ -316,6 +329,9 @@ impl Database {
                 ai_focus_x: row.get(16)?,
                 ai_focus_y: row.get(17)?,
                 combined_score: row.get::<_, Option<i64>>(18)?.map(|value| value.clamp(0, 100) as u8),
+                ai_provider: row.get(19)?,
+                ai_model: row.get(20)?,
+                ai_is_highlight: row.get::<_, Option<i64>>(21)?.map(|value| value != 0),
             })
         }).map_err(db_error)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
@@ -337,15 +353,43 @@ impl Database {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_job_ai_status(&mut self, job_id: &str, status: &str,
                                     message: Option<&str>, model: Option<&str>,
-                                    windows: Option<i64>) -> Result<(), String> {
+                                    windows: Option<i64>, provider: Option<&str>,
+                                    input_mode: Option<&str>) -> Result<(), String> {
         self.connection.execute(
             "UPDATE jobs SET ai_status=?2, ai_message=COALESCE(?3, ai_message),\
              ai_model=COALESCE(?4, ai_model), ai_windows=COALESCE(?5, ai_windows),\
+             ai_provider=COALESCE(?6, ai_provider),\
+             ai_input_mode=COALESCE(?7, ai_input_mode),\
              ai_error=CASE WHEN ?2 IN ('failed','rate_limited') THEN ?3 ELSE NULL END,\
              updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
-            params![job_id, status, message, model, windows],
+            params![job_id, status, message, model, windows, provider, input_mode],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Persist a rejected window so the failure can be explained later, without
+    /// ever turning it into a candidate.
+    pub(crate) fn record_ai_failure(&mut self, job_id: &str, item: &Value) -> Result<(), String> {
+        let window_start = item.get("windowStartMs").and_then(Value::as_i64).unwrap_or(0).max(0);
+        let window_end = item.get("windowEndMs").and_then(Value::as_i64).unwrap_or(0)
+            .max(window_start + 1);
+        let code = item.get("code").and_then(Value::as_str).unwrap_or("provider_error");
+        let message = item.get("message").and_then(Value::as_str).unwrap_or("");
+        self.connection.execute(
+            "INSERT INTO ai_assessments(job_id,candidate_id,window_start_ms,window_end_ms,\
+             is_highlight,event_type,interest_score,reason,origin,model,provider,input_mode,\
+             error_code,error_message) VALUES(?1,?2,?3,?4,0,'none',0,'',?5,?6,?7,?8,?9,?10)",
+            params![job_id,
+                    item.get("candidateId").and_then(Value::as_i64),
+                    window_start, window_end,
+                    item.get("origin").and_then(Value::as_str).unwrap_or("candidate"),
+                    item.get("model").and_then(Value::as_str).unwrap_or(""),
+                    item.get("provider").and_then(Value::as_str).unwrap_or(""),
+                    item.get("inputMode").and_then(Value::as_str).unwrap_or(""),
+                    code, message.chars().take(400).collect::<String>()],
         ).map_err(db_error)?;
         Ok(())
     }
@@ -363,12 +407,16 @@ impl Database {
         let combined = item.get("combinedScore").and_then(Value::as_i64).unwrap_or(0).clamp(0, 100);
         let event_type = item.get("eventType").and_then(Value::as_str).unwrap_or("other");
         let reason = item.get("reason").and_then(Value::as_str).unwrap_or("");
-        let model = item.get("model").and_then(Value::as_str).unwrap_or("gemini");
+        let model = item.get("model").and_then(Value::as_str).unwrap_or("");
+        let provider = item.get("provider").and_then(Value::as_str).unwrap_or("");
+        let input_mode = item.get("inputMode").and_then(Value::as_str).unwrap_or("");
         let ai_title = item.get("aiTitle").and_then(Value::as_str);
         let focus_x = item.get("focusX").and_then(Value::as_f64);
         let focus_y = item.get("focusY").and_then(Value::as_f64);
         let mostly_menu = item.get("mostlyMenu").and_then(Value::as_bool);
         let ai_peak = item.get("peakMs").and_then(Value::as_i64).map(|value| value.clamp(window_start, window_end));
+        let peak_offset = item.get("peakOffsetSeconds").and_then(Value::as_f64)
+            .or_else(|| ai_peak.map(|peak| (peak - window_start) as f64 / 1000.0));
         let candidate_id = item.get("candidateId").and_then(Value::as_i64);
 
         // Prefer the candidate the host named; otherwise match the model's peak
@@ -393,9 +441,11 @@ impl Database {
         if let Some(id) = target {
             self.connection.execute(
                 "UPDATE candidates SET ai_title=?2, ai_event_type=?3, ai_reason=?4, ai_score=?5,\
-                 ai_peak_ms=?6, ai_focus_x=?7, ai_focus_y=?8, combined_score=?9 WHERE id=?1",
+                 ai_peak_ms=?6, ai_focus_x=?7, ai_focus_y=?8, combined_score=?9,\
+                 ai_provider=?10, ai_model=?11, ai_is_highlight=?12 WHERE id=?1",
                 params![id, ai_title, event_type, reason, interest, ai_peak,
-                        focus_x, focus_y, combined],
+                        focus_x, focus_y, combined, provider, model,
+                        if is_highlight { 1 } else { 0 }],
             ).map_err(db_error)?;
         } else if is_highlight {
             if let Some(peak) = ai_peak {
@@ -412,15 +462,18 @@ impl Database {
                 self.connection.execute(
                     "INSERT INTO candidates(job_id,start_ms,peak_ms,end_ms,score,signals_json,\
                      evidence_json,explanation,title,title_source,clip_path,origin,ai_title,\
-                     ai_event_type,ai_reason,ai_score,ai_peak_ms,ai_focus_x,ai_focus_y,combined_score)\
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'gemini_cloud',NULL,'gemini',?9,?10,?11,?12,?13,?14,?15,?16)\
+                     ai_event_type,ai_reason,ai_score,ai_peak_ms,ai_focus_x,ai_focus_y,combined_score,\
+                     ai_provider,ai_model,ai_is_highlight)\
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'ai_cloud',NULL,'ai',?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,1)\
                      ON CONFLICT(job_id,peak_ms) DO UPDATE SET ai_title=excluded.ai_title,\
                      ai_event_type=excluded.ai_event_type, ai_reason=excluded.ai_reason,\
                      ai_score=excluded.ai_score, ai_peak_ms=excluded.ai_peak_ms,\
                      ai_focus_x=excluded.ai_focus_x, ai_focus_y=excluded.ai_focus_y,\
-                     combined_score=excluded.combined_score",
+                     combined_score=excluded.combined_score, ai_provider=excluded.ai_provider,\
+                     ai_model=excluded.ai_model, ai_is_highlight=1",
                     params![job_id, start, peak, end, combined, signals, evidence, explanation,
-                            title, event_type, reason, interest, ai_peak, focus_x, focus_y, combined],
+                            title, event_type, reason, interest, ai_peak, focus_x, focus_y, combined,
+                            provider, model],
                 ).map_err(db_error)?;
             }
         }
@@ -428,13 +481,15 @@ impl Database {
         self.connection.execute(
             "INSERT INTO ai_assessments(job_id,candidate_id,window_start_ms,window_end_ms,\
              is_highlight,event_type,interest_score,peak_ms,reason,mostly_menu,\
-             focus_x,focus_y,combined_score,origin,model)\
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+             focus_x,focus_y,combined_score,origin,model,provider,input_mode,\
+             peak_offset_seconds)\
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             params![job_id, target.or(candidate_id), window_start, window_end,
                     if is_highlight { 1 } else { 0 }, event_type, interest, ai_peak, reason,
                     mostly_menu.map(|value| if value { 1 } else { 0 }),
                     focus_x, focus_y, combined,
-                    item.get("origin").and_then(Value::as_str).unwrap_or("candidate"), model],
+                    item.get("origin").and_then(Value::as_str).unwrap_or("candidate"), model,
+                    provider, input_mode, peak_offset],
         ).map_err(db_error)?;
         Ok(())
     }

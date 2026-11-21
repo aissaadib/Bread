@@ -1,9 +1,13 @@
-//! Windows Credential Manager storage for the user's own Gemini API key.
+//! Windows Credential Manager storage for provider API keys.
 //!
-//! The key is never written to the repository, the SQLite database, the
-//! frontend, a log, a file on disk or a command line. It is stored as a generic
-//! credential under `TARGET`, read only when a cloud request is starting, and
-//! written to the child worker process through its stdin pipe.
+//! Every provider profile owns an independent credential target
+//! (`Bread/Provider/<profile id>`), so switching or deleting a profile never
+//! touches another provider's key. Keys are never written to the repository,
+//! the SQLite database, the frontend, a log, a file on disk or a command line.
+//! They are read only when an AI worker is starting and written to its stdin.
+//!
+//! The pre-0.5 single-key target (`Bread/GeminiApiKey`) is read once so existing
+//! installs keep working, then removed after its value is copied.
 
 #[cfg(windows)]
 mod platform {
@@ -129,27 +133,87 @@ mod platform {
     }
 }
 
-pub const TARGET: &str = "Bread/GeminiApiKey";
+/// Target used by Bread 0.4.x for its single Gemini key. Read once on upgrade.
+pub const LEGACY_GEMINI_TARGET: &str = "Bread/GeminiApiKey";
 
-pub fn store_gemini_key(key: &str) -> Result<(), String> {
+fn target_for(profile_id: &str) -> String {
+    format!("Bread/Provider/{profile_id}")
+}
+
+fn valid_id(profile_id: &str) -> bool {
+    !profile_id.is_empty()
+        && profile_id.len() <= 64
+        && profile_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
+
+fn validate_key(key: &str) -> Result<&str, String> {
     let trimmed = key.trim();
-    if trimmed.len() < 20 {
-        return Err("That API key looks too short. Paste the whole key from Google AI Studio.".into());
+    if trimmed.len() < 8 {
+        return Err(
+            "That API key looks too short. Paste the complete key from the provider's console."
+                .into(),
+        );
+    }
+    if trimmed.len() > 4096 {
+        return Err("That API key is too long.".into());
     }
     if trimmed.chars().any(char::is_whitespace) {
         return Err("API keys do not contain spaces. Paste the key again.".into());
     }
-    platform::store(TARGET, trimmed)
+    Ok(trimmed)
 }
 
-pub fn load_gemini_key() -> Result<Option<String>, String> {
-    platform::load(TARGET)
+pub fn store(profile_id: &str, key: &str) -> Result<(), String> {
+    if !valid_id(profile_id) {
+        return Err("That provider profile id is not valid.".into());
+    }
+    platform::store(&target_for(profile_id), validate_key(key)?)
 }
 
-pub fn delete_gemini_key() -> Result<bool, String> {
-    platform::delete(TARGET)
+pub fn load(profile_id: &str) -> Result<Option<String>, String> {
+    if !valid_id(profile_id) {
+        return Ok(None);
+    }
+    platform::load(&target_for(profile_id))
 }
 
-pub fn has_gemini_key() -> bool {
-    matches!(load_gemini_key(), Ok(Some(_)))
+pub fn delete(profile_id: &str) -> Result<bool, String> {
+    if !valid_id(profile_id) {
+        return Ok(false);
+    }
+    platform::delete(&target_for(profile_id))
+}
+
+pub fn has(profile_id: &str) -> bool {
+    matches!(load(profile_id), Ok(Some(_)))
+}
+
+pub fn legacy_gemini_key() -> Result<Option<String>, String> {
+    platform::load(LEGACY_GEMINI_TARGET)
+}
+
+pub fn delete_legacy_gemini_key() -> Result<bool, String> {
+    platform::delete(LEGACY_GEMINI_TARGET)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_shape_is_validated_before_storage() {
+        assert!(validate_key("short").is_err());
+        assert!(validate_key("has a space in it").is_err());
+        assert!(validate_key("gsk_0123456789abcdef").is_ok());
+    }
+
+    #[test]
+    fn profile_ids_cannot_escape_the_credential_namespace() {
+        assert!(valid_id("gemini-default"));
+        assert!(!valid_id("../other"));
+        assert!(!valid_id(""));
+        assert!(!valid_id(&"a".repeat(65)));
+    }
 }

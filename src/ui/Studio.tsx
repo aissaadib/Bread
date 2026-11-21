@@ -838,7 +838,7 @@ export default function Studio({
                 >
                   Use AI framing · {Math.round((activeClip.aiFocusX ?? 0.5) * 100)}% / {Math.round((activeClip.aiFocusY ?? 0.5) * 100)}%
                 </button>
-                <span className="control-hint">Gemini suggested this focus point. It is a suggestion, not tracking — adjust it freely.</span>
+                <span className="control-hint">The selected AI provider suggested this focus point. It is a suggestion, not tracking — adjust it freely.</span>
               </div>
             )}
           </div>

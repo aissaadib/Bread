@@ -127,30 +127,55 @@ fn reveal_short_export(state: State<'_, Arc<AppState>>, export_id: String) -> Re
 }
 
 #[tauri::command]
-fn ai_settings(state: State<'_, Arc<AppState>>) -> Result<ai::AiSettings, String> {
-    ai::settings(state.inner())
+fn ai_state(state: State<'_, Arc<AppState>>) -> Result<ai::AiState, String> {
+    ai::snapshot(state.inner())
 }
 
 #[tauri::command]
-fn save_ai_settings(state: State<'_, Arc<AppState>>, request: ai::SaveAiSettings)
-    -> Result<ai::AiSettings, String> {
+fn ai_save_provider(state: State<'_, Arc<AppState>>, profile: ai::ProviderProfile)
+    -> Result<ai::AiState, String> {
+    ai::save_provider(state.inner(), profile)
+}
+
+#[tauri::command]
+fn ai_delete_provider(state: State<'_, Arc<AppState>>, id: String) -> Result<ai::AiState, String> {
+    ai::delete_provider(state.inner(), &id)
+}
+
+#[tauri::command]
+fn ai_set_active_provider(state: State<'_, Arc<AppState>>, id: String)
+    -> Result<ai::AiState, String> {
+    ai::set_active_provider(state.inner(), &id)
+}
+
+#[tauri::command]
+fn ai_store_provider_key(state: State<'_, Arc<AppState>>, id: String, key: String)
+    -> Result<ai::AiState, String> {
+    ai::store_key(state.inner(), &id, &key)
+}
+
+#[tauri::command]
+fn ai_clear_provider_key(state: State<'_, Arc<AppState>>, id: String)
+    -> Result<ai::AiState, String> {
+    ai::clear_key(state.inner(), &id)
+}
+
+#[tauri::command]
+fn ai_test_provider(app: AppHandle, state: State<'_, Arc<AppState>>, id: String,
+                    probe: String) -> Result<ai::ProbeResult, String> {
+    ai::probe(&app, state.inner(), &id, &probe)
+}
+
+#[tauri::command]
+fn ai_provider_models(app: AppHandle, state: State<'_, Arc<AppState>>, id: String)
+    -> Result<Vec<String>, String> {
+    ai::discover_models(&app, state.inner(), &id)
+}
+
+#[tauri::command]
+fn ai_save_settings(state: State<'_, Arc<AppState>>, request: ai::SaveAiSettings)
+    -> Result<ai::AiState, String> {
     ai::save_settings(state.inner(), request)
-}
-
-#[tauri::command]
-fn set_gemini_key(state: State<'_, Arc<AppState>>, key: String) -> Result<ai::AiSettings, String> {
-    ai::store_key(state.inner(), &key)
-}
-
-#[tauri::command]
-fn clear_gemini_key(state: State<'_, Arc<AppState>>) -> Result<ai::AiSettings, String> {
-    ai::clear_key(state.inner())
-}
-
-#[tauri::command]
-fn test_ai_connection(app: AppHandle, state: State<'_, Arc<AppState>>)
-    -> Result<ai::AiConnectionResult, String> {
-    ai::test_connection(&app, state.inner())
 }
 
 #[tauri::command]
@@ -537,8 +562,9 @@ pub fn run() {
             register_media, list_history, start_analysis, cancel_analysis,
             get_caption_data, default_export_dir, start_short_export, retry_short_export,
             cancel_short_export, list_exports, open_short_export, reveal_short_export,
-            ai_settings, save_ai_settings, set_gemini_key, clear_gemini_key,
-            test_ai_connection, start_ai_analysis, cancel_ai_analysis,
+            ai_state, ai_save_provider, ai_delete_provider, ai_set_active_provider,
+            ai_store_provider_key, ai_clear_provider_key, ai_test_provider,
+            ai_provider_models, ai_save_settings, start_ai_analysis, cancel_ai_analysis,
         ])
         .run(tauri::generate_context!())
         .expect("Bread desktop runtime failed");

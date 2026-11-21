@@ -81,6 +81,7 @@ HIGHLIGHT_DEFINITION = (
 DEFAULTS: dict[str, Any] = {
     "model": DEFAULT_MODEL,
     "max_windows": 6,
+    "frames_per_window": 3,
     "window_seconds": 22,
     "segment_seconds": 30,
     "pre_roll_seconds": 4,
@@ -136,6 +137,7 @@ def settings(config: dict[str, Any] | None) -> dict[str, Any]:
             elif isinstance(value, str):
                 merged[key] = value
     merged["max_windows"] = max(1, min(12, int(merged["max_windows"])))
+    merged["frames_per_window"] = max(1, min(8, int(merged["frames_per_window"])))
     merged["window_seconds"] = max(6.0, min(60.0, float(merged["window_seconds"])))
     merged["segment_seconds"] = max(
         merged["window_seconds"], min(120.0, float(merged["segment_seconds"]))
@@ -294,6 +296,106 @@ def build_prompt(window: dict[str, Any]) -> str:
         "- Output JSON that matches the provided schema."
         f"{local_note}"
     )
+
+
+def build_frame_prompt(window: dict[str, Any], frames: list[dict[str, Any]],
+                       transcript_cues: list[dict[str, Any]] | None = None) -> str:
+    """Prompt for sampled-frame analysis: a few stills, not continuous video."""
+    start_ms = int(window["start_ms"])
+    times = ", ".join(
+        f"{round((int(frame['timestampMs']) - start_ms) / 1000.0, 2)}s"
+        for frame in frames
+    )
+    cues = ""
+    if transcript_cues:
+        lines = [f"  [{cue['at_seconds']}s] {cue['text']}" for cue in transcript_cues[:12]]
+        cues = "\nTranscript lines inside this window:\n" + "\n".join(lines) + "\n"
+    elif transcript_cues is not None:
+        cues = "\nNo speech was transcribed inside this window.\n"
+    signals = ", ".join(str(signal).replace("_", " ")
+                        for signal in window.get("local_signals") or [])
+    return (
+        "You are reviewing a few still frames sampled from one short segment of a "
+        "gaming recording. The frames are not continuous video and you cannot hear "
+        "audio, so judge only what is visible plus the text evidence below.\n\n"
+        f"{HIGHLIGHT_DEFINITION}\n\n"
+        f"The window runs {round((int(window['end_ms']) - start_ms) / 1000.0, 2)}s. "
+        f"The attached images are at window offsets: {times} (in the order attached).\n"
+        + (f"Local detector signals: {signals}.\n" if signals else "")
+        + cues
+        + "\nRules:\n"
+        "- peak_offset_seconds is the most interesting instant, in seconds from the "
+        "start of this window (0 = window start).\n"
+        "- If the frames show menus, lobbies, loading screens or inventories, set "
+        "mostly_menu to true.\n"
+        "- If nothing worthwhile is visible, set is_highlight to false and "
+        "interest_score below 25 with peak_offset_seconds null.\n"
+        "- visual_focus is the normalized centre of the main action (0 to 1) if a "
+        "single focus is visible.\n"
+        "- reason is one sentence about what is visible in the frames, with no "
+        "speculation beyond them.\n"
+        "- Output only JSON matching the provided schema."
+    )
+
+
+def build_reasoning_prompt(window: dict[str, Any], visual_note: str,
+                           evidence_text: str) -> str:
+    """Second pass: a text model reasons over the vision model's observation."""
+    return (
+        "You are the final judge for one short segment of a gaming recording. Another "
+        "model looked at a few sampled still frames and reported the observation "
+        "below. You cannot see the recording; use that observation, the transcript "
+        "and the detector evidence together.\n\n"
+        f"{HIGHLIGHT_DEFINITION}\n\n"
+        f"Visual observation from the frame model:\n{visual_note.strip()[:1200]}\n\n"
+        f"{evidence_text}\n\n"
+        "Rules:\n"
+        "- Combine the visual observation with the transcript evidence; neither alone "
+        "is proof.\n"
+        "- peak_offset_seconds is in seconds from the start of this window.\n"
+        "- If the moment is not worth sharing, set is_highlight false and "
+        "interest_score below 25.\n"
+        "- reason is one grounded sentence and must not invent details that are not "
+        "in the observation or the evidence.\n"
+        "- Output only JSON matching the provided schema."
+    )
+
+
+def normalized_result(assessment: dict[str, Any], window: dict[str, Any], *,
+                      provider: str, model: str, input_mode: str,
+                      models: list[str] | None = None) -> dict[str, Any]:
+    """The shared result schema every provider is normalized into."""
+    return {
+        "candidateId": window.get("candidate_id"),
+        "windowStartMs": int(window["start_ms"]),
+        "windowEndMs": int(window["end_ms"]),
+        "origin": window.get("origin", "candidate"),
+        "isHighlight": assessment["is_highlight"],
+        "eventType": assessment["event_type"],
+        "interestScore": assessment["interest_score"],
+        "peakMs": assessment["peak_ms"],
+        "peakOffsetSeconds": (None if assessment["peak_ms"] is None else
+                              round((assessment["peak_ms"] - int(window["start_ms"]))
+                                    / 1000.0, 2)),
+        "reason": assessment["reason"],
+        "visualFocus": (None if assessment["focus_x"] is None else {
+            "x": assessment["focus_x"], "y": assessment["focus_y"]}),
+        "aiTitle": build_title(assessment),
+        "focusX": assessment["focus_x"],
+        "focusY": assessment["focus_y"],
+        "mostlyMenu": assessment["mostly_menu"],
+        "provider": provider,
+        "model": model,
+        "inputMode": input_mode,
+        "models": list(models or [model]),
+        "assessedAt": _now_iso(),
+    }
+
+
+def _now_iso() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def _strip_fences(text: str) -> str:

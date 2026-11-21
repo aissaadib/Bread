@@ -234,20 +234,31 @@ class GeminiClient:
         except GeminiError:
             return False
 
-    def assess(self, file_uri: str, mime_type: str, prompt: str) -> str:
-        data = self._json("POST", f"{API_PATH}/models/{self.model}:generateContent", {
-            "contents": [{
-                "role": "user",
-                "parts": [
-                    {"file_data": {"mime_type": mime_type, "file_uri": file_uri}},
-                    {"text": prompt},
-                ],
-            }],
-            "generationConfig": {
-                "temperature": 0.2,
-                "responseMimeType": "application/json",
-                "responseSchema": ai.RESPONSE_SCHEMA,
-            },
+    def list_models(self) -> list[str]:
+        """Documented model discovery endpoint, used by the settings UI."""
+        data = self._json("GET", f"{API_PATH}/models")
+        models = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(models, list):
+            raise GeminiError("Gemini did not return a model list.",
+                              code="models_unsupported")
+        names = sorted({str(item.get("name") or "").split("/")[-1]
+                        for item in models if isinstance(item, dict)} - {""})
+        if not names:
+            raise GeminiError("Gemini returned an empty model list.",
+                              code="models_unsupported")
+        return names
+
+    def generate(self, parts: list[dict[str, Any]], *, model: str | None = None,
+                 temperature: float = 0.2, schema: bool = True) -> str:
+        """One generateContent call with arbitrary parts (text, image, video)."""
+        generation: dict[str, Any] = {"temperature": temperature}
+        if schema:
+            generation["responseMimeType"] = "application/json"
+            generation["responseSchema"] = ai.RESPONSE_SCHEMA
+        data = self._json("POST",
+                          f"{API_PATH}/models/{model or self.model}:generateContent", {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": generation,
         })
         candidates = data.get("candidates") or []
         if not candidates:
@@ -262,6 +273,13 @@ class GeminiClient:
             raise GeminiError(f"Gemini returned an empty assessment (finish: {finish}).",
                               code="empty_response")
         return text
+
+    def assess(self, file_uri: str, mime_type: str, prompt: str,
+               *, model: str | None = None) -> str:
+        return self.generate([
+            {"file_data": {"mime_type": mime_type, "file_uri": file_uri}},
+            {"text": prompt},
+        ], model=model)
 
 
 def _header(headers: dict[str, str], name: str) -> str | None:
