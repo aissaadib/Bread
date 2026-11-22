@@ -831,6 +831,12 @@ export default function AiProviders({ targetJobId, targetReady, onChanged }: Pro
                 {sentKinds.length ? sentKinds.map((line) => <li key={line}>{line}</li>) : (
                   <li>Prepare and test a provider first; its exact disclosure appears here.</li>
                 )}
+                {active?.kind === "gemini" && (
+                  <li>
+                    Google states that content submitted on the Gemini free tier may be used to improve
+                    its products. Bread sends only the selected segment or evidence, never the full recording.
+                  </li>
+                )}
                 <li>
                   {active?.name ?? "The provider"} processes it under its own terms and quota; cloud inference is not
                   guaranteed to be free.
