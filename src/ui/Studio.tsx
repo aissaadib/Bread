@@ -33,7 +33,7 @@ const MODE_OPTIONS: Array<{ value: FramingMode; label: string; hint: string }> =
 ];
 
 const ASPECT_LABELS: Record<string, string> = {
-  vertical: "Reels / Shorts · 1080 × 1920",
+  vertical: "Reels / Shorts · 1080 × 1920 · 9:16",
   square: "Square · 1080 × 1080",
   original: "Original resolution",
 };

@@ -1,6 +1,6 @@
 # Manual highlight evaluation
 
-Synthetic recordings in the test suite check event extraction, timestamps, cancellation, multi-track coalescing, model discovery, and result bounds. They are not evidence of useful real-world highlight detection. This document records the real-media checks performed for the v0.2 detector and separates measured observations from claims the sample cannot support.
+Synthetic recordings in the test suite check event extraction, timestamps, cancellation, multi-track coalescing, model discovery, and result bounds. They are not evidence of useful real-world highlight detection. This document records the real-media checks performed for the local detector, including a packaged Bread re-run on 2026-11-22, and separates measured observations from claims the sample cannot support.
 
 ## Labeled real gameplay
 
@@ -8,11 +8,11 @@ Recording: `C:\Users\aissa\Downloads\1026.mp4`
 
 - 36.73 s, 1920×1080, 30 fps, Rocket League.
 - Audio: AAC track that is digitally silent.
-- Manual label from frame review: goal explosion visible at approximately **32.5–36.0 s**, strongest moment approximately **34.5 s**. This is a single reviewer label on a single recording, not a held-out benchmark set.
+- Manual label from frame review, re-checked on 2026-11-22: the goal explosion is visible at approximately **33.0–34.5 s**, strongest around **33.5–34.0 s**. The recording tabs out to a YouTube video at approximately **34.75 s**. This is a single reviewer label on a single recording, not a held-out benchmark set. The earlier label (32.5–36.0 s, peak 34.5 s) incorrectly included the tab-out and is superseded.
 
 ### Result
 
-| Measure | Before v0.2 | Final packaged desktop app |
+| Measure | Before v0.2 | Packaged Bread (2026-11-22) |
 | --- | --- | --- |
 | Candidates | 0 | 1 |
 | Start | — | 18.000 s |
@@ -20,21 +20,25 @@ Recording: `C:\Users\aissa\Downloads\1026.mp4`
 | End | — | 36.733 s |
 | Score | — | 31/100 |
 | Signals | — | `visual_activity` |
-| Matched labeled event | no | yes |
-| Peak error vs manual 34.5 s | — | +0.5 s |
-| Candidate contained the 32.5–36.0 s event | no | yes |
+| Candidate window contains the 33.0–34.5 s goal | no | yes |
+| Peak on the goal | no | no (35.0 s is the tab-out) |
+| Peak error vs strongest goal frame (~33.7 s) | — | ~+1.0 to +1.3 s, outside the goal interval |
 
-For this single sample: precision **1/1**, recall **1/1**, F1 **1.0**. These are descriptive counts, not a population estimate.
+The single candidate's broad window contains the goal, but the selected peak does not. The peak is on the tab-out, so this sample does not demonstrate correct peak localization; no precision, recall, or F1 figure is claimed from it. Candidate-level overlap on one recording is too weak to report as accuracy.
 
-The 18.000 s start is the configured 15-second pre-roll before the first evidence sample at 33.000 s, not a detection of action at 18 s. The evidence samples were at 33.000, 34.000, and 35.000 s with magnitudes 0.585, 0.716, and 0.781. The peak is therefore the useful timestamp; the start/end define the export window.
+The 18.000 s start is the configured 15-second pre-roll before the first evidence sample at 33.000 s, not a detection of action at 18 s. The evidence samples were at 33.000, 34.000, and 35.000 s with magnitudes 0.585, 0.716, and 0.781. The largest sample is the tab-out at 35.000 s; the score of 31 is exactly **0.781 × the 40-point visual weight**. The peak is not a useful timestamp on this sample. The detector needs a menu/tab-out penalty or a better peak rule before this can be called correct localization.
 
-The end is +0.733 s beyond the manual interval because the candidate is clamped to the recording duration and the goal aftermath continues to the file end.
+The end is 36.733 s because the candidate window is clamped to the recording duration; it includes the YouTube tab-out, not just the goal aftermath. The window is therefore wider than the action, and its end is not a detection boundary.
 
-### Runtime in the desktop app
+### Runtime in the packaged app
 
-- Import to visible results, polled through the packaged WebView UI: **5.18 s**.
-- Persisted job interval: **4.72 s** (`created_at` to `updated_at`).
-- Throughput: approximately **7.1–7.8× real time** for this 1080p30 clip including MP4 export.
+- Packaged re-runs on 2026-11-22: the first persisted analysis interval was **9.648 s**; a later run on the same build (19:30) measured **8.697 s** wall time from `start_analysis` to a completed job.
+- That later run then exported the same clip twice through Studio (default center crop, then right-edge crop): **10.831 s** and **10.829 s**. Both outputs probed as 1080×1920, 9:16, 18.733 s, with AAC stereo audio and no rotation metadata.
+- The rebuilt package (with the 9:16 preset label) exported the default crop again in **6.520 s**; the output probed identically at 1080×1920, 30/1 fps, 18.733 s and 29,270,181 bytes.
+- Default Reels / Shorts export: **4.905 s** for an 18.733 s output.
+- Job creation to completed export: **17.657 s**.
+- Analysis throughput: **3.8× real time** for the 36.73 s source; including export, **2.5× real time**.
+- Earlier v0.4 run: 5.18 s import-to-results and a 4.72 s persisted job interval. These are separate builds and are not directly comparable.
 
 ## Silent-audio behavior
 
@@ -115,11 +119,11 @@ Desktop check:
 
 ## Limitations
 
-- **Single real gameplay sample.** The 1/1 precision and recall and +0.5 s peak error are observations on one 36.7 s recording. No claim of general accuracy is made.
-- **Pre-roll affects start boundaries.** The 15 s pre-roll can make a clip start well before the action. The peak timestamp is the primary output, and the clip window is intentionally wider for context.
+- **Single real gameplay sample.** The candidate window contains the goal, but the selected peak is a later tab-out. This is one 36.7 s recording, not a benchmark; no precision/recall/F1 or peak-error claim is made.
+- **Pre-roll affects start boundaries.** The 15 s pre-roll can make a clip start well before the action. The peak is intended as the primary output, but this sample shows it can select a tab-out; see above.
 - **No real multi-track gameplay sample.** Multi-track coalescing is verified by unit tests, not by a measured multi-track recording.
 - **Speech can still trigger audio anomalies.** VAD supplies positive speech evidence but does not suppress every loud commentary spike. The speech-heavy gameplay population remains unmeasured.
 - **Generic detector.** Menus, alt-tabs, and scene cuts can score; quiet gameplay can be missed if motion and histogram change remain below the gates.
 - **Optional models.** VAD and Whisper are functional in the project `.venv`, but are not bundled. A different Python environment needs the optional requirements and a local model.
-- **Rust test harness.** On this machine’s GNU toolchain, Tauri-linked test binaries fail at process startup with `STATUS_ENTRYPOINT_NOT_FOUND`. `cargo check` and the release desktop build pass; the Tauri-free `src-tauri/logic-tests` crate passes 3/3 and is the verified test path.
+- **Rust test harness.** On this machine’s GNU toolchain, Tauri-linked test binaries fail at process startup with `STATUS_ENTRYPOINT_NOT_FOUND`. `cargo check` and the release desktop build pass; the Tauri-free `src-tauri/logic-tests` crate passes 7/7 and is the verified test path.
 - **No population metrics.** Precision, recall, boundary error, and runtime should be recomputed on a larger labeled set before tuning thresholds or claiming real-world accuracy.
