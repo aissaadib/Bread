@@ -84,9 +84,15 @@ class AssessmentParsingTests(unittest.TestCase):
             ai.parse_assessment(valid_reply(peak_offset_seconds=None), WINDOW)
         self.assertEqual(caught.exception.code, "missing_peak")
 
-    def test_out_of_range_timestamps_are_clamped_to_the_segment(self) -> None:
-        late = ai.parse_assessment(valid_reply(peak_offset_seconds=9999), WINDOW)
-        early = ai.parse_assessment(valid_reply(peak_offset_seconds=-50), WINDOW)
+    def test_impossible_timestamps_are_rejected_not_clamped(self) -> None:
+        for offset in (9999, -50):
+            with self.assertRaises(ai.AssessmentError) as caught:
+                ai.parse_assessment(valid_reply(peak_offset_seconds=offset), WINDOW)
+            self.assertEqual(caught.exception.code, "peak_out_of_bounds")
+
+    def test_nearby_timestamps_are_clamped_to_the_segment(self) -> None:
+        late = ai.parse_assessment(valid_reply(peak_offset_seconds=23.0), WINDOW)
+        early = ai.parse_assessment(valid_reply(peak_offset_seconds=-0.4), WINDOW)
         self.assertEqual(late["peak_ms"], WINDOW["end_ms"])
         self.assertEqual(early["peak_ms"], WINDOW["start_ms"])
 

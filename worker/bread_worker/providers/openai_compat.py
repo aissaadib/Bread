@@ -103,10 +103,11 @@ class OpenAICompatAdapter(ProviderAdapter):
     def _request(self, method: str, path: str, payload: dict[str, Any] | None = None,
                  *, retry_on_429: bool = True, timeout: float | None = None) -> Any:
         data = None if payload is None else json.dumps(payload).encode("utf-8")
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Accept": "application/json",
-        }
+        headers = {"Accept": "application/json"}
+        # A keyless local endpoint must receive no Authorization header at all:
+        # an invented placeholder would look like a credential Bread made up.
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
         if data:
             headers["Content-Type"] = "application/json"
         url = f"{self.base_url}{path}"

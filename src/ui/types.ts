@@ -141,7 +141,7 @@ export type StartExportResult = {
   exports: ExportRecord[];
 };
 
-export type AiProviderKind = "gemini" | "groq" | "custom";
+export type AiProviderKind = "gemini" | "groq" | "ollama" | "custom";
 
 export type AiProviderProfile = {
   id: string;
@@ -176,7 +176,86 @@ export type AiCatalogKind = {
   capabilities: string[];
   models: AiCatalogModel[];
   documentation: string | null;
+  requiresKey?: boolean;
+  note?: string;
 };
+
+export type DownloadRecord = {
+  sourceId: number;
+  canonicalUrl: string;
+  webpageUrl: string | null;
+  title: string | null;
+  uploader: string | null;
+  extractor: string | null;
+  formatId: string | null;
+  height: number | null;
+  downloadedAt: string;
+};
+
+export type UrlFormat = {
+  height: number;
+  ext: string;
+  fps: number | null;
+  filesize: number | null;
+  format_id: string | null;
+};
+
+export type UrlProbe = {
+  url: string;
+  title: string;
+  uploader: string | null;
+  extractor: string | null;
+  durationSeconds: number | null;
+  thumbnail: string | null;
+  webpageUrl: string | null;
+  formats: UrlFormat[];
+  descriptionAvailable: boolean;
+  alreadyImported: DownloadRecord | null;
+};
+
+export type DownloadEvent = {
+  job_id: string;
+  type: string;
+  stage?: string;
+  progress?: number;
+  message?: string;
+  media?: MediaInfo;
+  sourceId?: number;
+};
+
+export type PostizChannel = {
+  id: string;
+  name: string;
+  identifier: string;
+  picture: string | null;
+  disabled: boolean;
+};
+
+export type Publication = {
+  id: string;
+  exportId: string;
+  provider: string;
+  channelId: string;
+  channelName: string | null;
+  mode: string;
+  scheduledFor: string | null;
+  postId: string | null;
+  groupId: string | null;
+  status: string;
+  releaseUrl: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type PostizState = {
+  baseUrl: string;
+  hasKey: boolean;
+  configured: boolean;
+  organization: string | null;
+};
+
+export type AiEventType = { id: string; label: string };
 
 export type AiCatalog = {
   capabilities: Record<string, string>;
@@ -190,6 +269,14 @@ export type AiState = {
   enabled: boolean;
   maxWindows: number;
   framesPerWindow: number;
+  maxClips: number;
+  clipSeconds: number;
+  sensitivity: number;
+  gameCategory: string;
+  includeEvents: string[];
+  excludeEvents: string[];
+  customInstructions: string;
+  eventTypes: AiEventType[];
   consentAccepted: boolean;
   consentProvider: string | null;
   privacyNote: string;
@@ -222,7 +309,14 @@ export type AiAssessmentItem = {
   isHighlight: boolean;
   eventType: string;
   interestScore: number;
+  confidence?: number;
+  category?: string;
   peakMs: number | null;
+  clipStartMs?: number;
+  clipEndMs?: number;
+  clipAllowed?: boolean;
+  filtered?: string;
+  provenance?: string;
   reason: string;
   aiTitle: string | null;
   focusX: number | null;
@@ -256,6 +350,8 @@ export type AiEvent = {
   progress?: number;
   item?: AiAssessmentItem;
   provider?: string;
+  local?: boolean;
+  maxClips?: number;
   inputMode?: string;
   inputModeLabel?: string;
   models?: string[];

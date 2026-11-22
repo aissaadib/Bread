@@ -136,6 +136,9 @@ mod platform {
 /// Target used by Bread 0.4.x for its single Gemini key. Read once on upgrade.
 pub const LEGACY_GEMINI_TARGET: &str = "Bread/GeminiApiKey";
 
+/// Postiz is a single opt-in connection, not a provider profile.
+pub const POSTIZ_TARGET: &str = "Bread/Postiz";
+
 fn target_for(profile_id: &str) -> String {
     format!("Bread/Provider/{profile_id}")
 }
@@ -188,6 +191,21 @@ pub fn delete(profile_id: &str) -> Result<bool, String> {
 
 pub fn has(profile_id: &str) -> bool {
     matches!(load(profile_id), Ok(Some(_)))
+}
+pub fn store_postiz_key(key: &str) -> Result<(), String> {
+    platform::store(POSTIZ_TARGET, validate_key(key)?)
+}
+
+pub fn load_postiz_key() -> Result<Option<String>, String> {
+    platform::load(POSTIZ_TARGET)
+}
+
+pub fn delete_postiz_key() -> Result<bool, String> {
+    platform::delete(POSTIZ_TARGET)
+}
+
+pub fn has_postiz_key() -> bool {
+    matches!(load_postiz_key(), Ok(Some(_)))
 }
 
 pub fn legacy_gemini_key() -> Result<Option<String>, String> {

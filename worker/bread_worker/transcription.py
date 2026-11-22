@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Callable
 
@@ -60,6 +63,56 @@ def _resolve_model_path() -> Path | None:
 def available() -> bool:
     """True when a local Faster-Whisper model can be used without downloading anything."""
     return _resolve_model_path() is not None
+
+
+def _cache_dir() -> Path:
+    explicit = os.environ.get("BREAD_TRANSCRIPT_CACHE", "").strip()
+    return Path(explicit) if explicit else Path(tempfile.gettempdir()) / "bread-transcripts"
+
+
+def cache_key(path: str, model_path: Path) -> str:
+    """Fingerprint the source and the model configuration for transcript reuse."""
+    digest = hashlib.sha256()
+    try:
+        stat = Path(path).stat()
+        digest.update(f"{Path(path).resolve()}|{stat.st_size}|{int(stat.st_mtime)}".encode("utf-8"))
+    except OSError:
+        digest.update(str(path).encode("utf-8"))
+    digest.update(str(model_path.resolve()).encode("utf-8"))
+    digest.update(b"beam=1|word_timestamps|condition_on_previous_text=false|device=cpu|int8")
+    return digest.hexdigest()
+
+
+def transcribe_cached(path: str, progress: Callable[[str], None]) -> tuple[list[dict], str | None]:
+    """Transcribe once per source/model configuration, then reuse the result."""
+    model_path = _resolve_model_path()
+    if model_path is None:
+        return transcribe(path, progress)
+    cache_file = _cache_dir() / f"{cache_key(path, model_path)}.json"
+    try:
+        if cache_file.is_file():
+            payload = json.loads(cache_file.read_text(encoding="utf-8"))
+            transcript = payload.get("transcript")
+            if isinstance(transcript, list) and transcript:
+                progress("Reused the cached local transcript")
+                return transcript, None
+    except (OSError, json.JSONDecodeError):
+        pass
+    transcript, notice = transcribe(path, progress)
+    if transcript and not notice:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            temporary = cache_file.with_suffix(".tmp")
+            temporary.write_text(json.dumps({
+                "engine": "faster-whisper",
+                "model": str(model_path),
+                "transcript": transcript,
+            }), encoding="utf-8")
+            temporary.replace(cache_file)
+        except OSError:
+            # A cache write failure must never fail the analysis.
+            pass
+    return transcript, notice
 
 
 def transcribe(path: str, progress: Callable[[str], None]) -> tuple[list[dict], str | None]:

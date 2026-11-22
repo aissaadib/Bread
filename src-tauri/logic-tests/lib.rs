@@ -190,6 +190,89 @@ mod tests {
     }
 
     #[test]
+    fn ai_clips_use_validated_bounds_and_never_duplicate_on_retry() {
+        use super::storage::Database;
+        use serde_json::json;
+        use std::fs;
+
+        let directory = std::env::temp_dir()
+            .join(format!("bread-local-ai-test-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("test.sqlite3");
+        let _ = fs::remove_file(&path);
+
+        let mut database = Database::open(&path).unwrap();
+        let source_id = database.register_source(&super::MediaInfo {
+            path: "C:/videos/gameplay.mp4".into(),
+            name: "gameplay.mp4".into(),
+            duration_seconds: 696.7,
+            size_bytes: 1_000,
+            width: Some(1280),
+            height: Some(720),
+            frame_rate: Some("60.00 fps".into()),
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            audio_tracks: 1,
+        }).unwrap();
+        database.create_job("job-local", source_id, "{}").unwrap();
+        database.update_event(&json!({
+            "job_id": "job-local", "type": "candidate", "candidate": {
+                "start_ms": 18_000, "peak_ms": 35_000, "end_ms": 36_733,
+                "score": 31, "signals": ["visual_activity"],
+                "evidence": [], "explanation": "sampled frames showed a visual scene change",
+                "title": "Visual Moment 00-35", "title_source": "evidence_fallback"
+            }
+        })).unwrap();
+
+        // A local model proposes its own clip inside a sampled window.
+        let item = json!({
+            "candidateId": null, "windowStartMs": 60_000, "windowEndMs": 80_000,
+            "origin": "sample", "isHighlight": true, "eventType": "goal",
+            "category": "goal", "interestScore": 88, "confidence": 88,
+            "peakMs": 70_000, "clipStartMs": 64_000, "clipEndMs": 76_000,
+            "clipAllowed": true, "provenance": "ai", "local": true,
+            "reason": "The ball crosses the line after a counter-attack.",
+            "aiTitle": "Goal - counter-attack finish", "focusX": 0.4, "focusY": 0.6,
+            "combinedScore": 66, "model": "qwen2.5vl:3b",
+            "provider": "Ollama (local)", "inputMode": "sampled_frames"
+        });
+        database.apply_ai_item("job-local", &item).unwrap();
+
+        let after = database.candidates("job-local").unwrap();
+        assert_eq!(after.len(), 2);
+        let added = after.iter().find(|row| row.origin == "ai").expect("AI candidate");
+        assert_eq!(added.start_ms, 64_000, "the model's clip start is kept");
+        assert_eq!(added.end_ms, 76_000, "the model's clip end is kept");
+        assert_eq!(added.peak_ms, 70_000);
+        assert_eq!(added.title_source, "ai_local");
+        assert_eq!(added.ai_provider.as_deref(), Some("Ollama (local)"));
+        assert_eq!(added.ai_model.as_deref(), Some("qwen2.5vl:3b"));
+        assert_eq!(added.ai_score, Some(88));
+        assert_eq!(added.ai_is_highlight, Some(true));
+
+        // Retrying the same assessment must not create a second candidate.
+        database.apply_ai_item("job-local", &item).unwrap();
+        assert_eq!(database.candidates("job-local").unwrap().len(), 2,
+                   "a retried assessment must be idempotent");
+
+        // Past the configured clip cap the assessment is stored, not promoted.
+        database.apply_ai_item("job-local", &json!({
+            "candidateId": null, "windowStartMs": 200_000, "windowEndMs": 220_000,
+            "origin": "sample", "isHighlight": true, "eventType": "clutch",
+            "interestScore": 71, "peakMs": 210_000, "clipStartMs": 206_000,
+            "clipEndMs": 216_000, "clipAllowed": false, "local": true,
+            "reason": "A late defensive stop.", "combinedScore": 55,
+            "model": "qwen2.5vl:3b", "provider": "Ollama (local)",
+            "inputMode": "sampled_frames"
+        })).unwrap();
+        assert_eq!(database.candidates("job-local").unwrap().len(), 2,
+                   "a clip past the cap must not create a candidate");
+
+        drop(database);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn database_upgrades_from_v4_and_keeps_existing_settings() {
         use super::storage::Database;
         use rusqlite::Connection;
@@ -228,7 +311,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         let provider_columns: i64 = connection.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name='ai_provider'",
             [],
@@ -241,6 +324,20 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert_eq!(assessment_columns, 4);
+        // Migration 006 is additive: URL provenance and publications are added
+        // without touching the rows above.
+        let boundary_column: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('candidates') WHERE name='boundary_source'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(boundary_column, 1);
+        let new_tables: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('source_downloads','publications')",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(new_tables, 2);
         drop(connection);
         let _ = fs::remove_file(&path);
     }

@@ -166,7 +166,8 @@ def assess_window(adapter, mode: str, source: str, info: dict[str, Any] | None,
                   temporary: Path, options: dict[str, Any],
                   cancelled: threading.Event, index: int, total: int,
                   job_id: str, reasoning=None,
-                  candidates: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                  candidates: list[dict[str, Any]] | None = None,
+                  duration_ms: int = 0) -> dict[str, Any]:
     """One window: prepare the declared input, ask one provider, validate."""
     if cancelled.is_set():
         raise CancelledError()
@@ -175,52 +176,104 @@ def assess_window(adapter, mode: str, source: str, info: dict[str, Any] | None,
     local = _match_candidate(window, candidates or [])
     window = {**window, "local_description": local.get("description", "")}
 
-    raw = ""
+    # Prepare the evidence once; only the request is repeated on a bad reply.
+    segment: Path | None = None
+    frames: list[dict[str, Any]] = []
+    package: dict[str, Any] = {}
+    cues: list[dict[str, Any]] = []
     if mode == NATIVE_VIDEO:
         segment = temporary / f"window-{index:02d}.mp4"
+        send("ai_progress", jobId=job_id, stage="extracting",
+             progress=_progress(index, total, 0.0), window=index, total=total)
         try:
-            send("ai_progress", jobId=job_id, stage="extracting",
-                 progress=_progress(index, total, 0.0), window=index, total=total)
             extract_segment(source, info or {}, window, segment,
                             int(options["segment_max_width"]))
-            if cancelled.is_set():
-                raise CancelledError()
-            send("ai_progress", jobId=job_id, stage="assessing",
-                 progress=_progress(index, total, 0.4), window=index, total=total)
-            raw = adapter.assess_video(str(segment), ai.build_prompt(window))
-        finally:
+        except Exception:
             segment.unlink(missing_ok=True)
+            raise
     elif mode == SAMPLED_FRAMES:
         cues = evidence_builder.transcript_cues(transcript, window)
-        count = max(1, min(int(options["frames_per_window"]),
-                           int(getattr(adapter.profile, "max_images", 3) or 3)))
+        limit = int(getattr(adapter.profile, "max_images", 3) or 3)
+        count = int(options["frames_per_window"])
+        # A window the local detector already suspects gets one extra frame: the
+        # extra density is spent on the moment most likely to matter.
+        if window.get("origin") == "candidate" and int(window.get("local_score") or 0) >= 60:
+            count += 1
+        count = max(1, min(count, limit))
         send("ai_progress", jobId=job_id, stage="extracting_frames",
              progress=_progress(index, total, 0.0), window=index, total=total)
         frames = extract_frames(source, info or {}, window, count,
-                                int(options["segment_max_width"]))
-        if cancelled.is_set():
-            raise CancelledError()
-        send("ai_progress", jobId=job_id, stage="assessing",
-             progress=_progress(index, total, 0.35), window=index, total=total)
-        raw = adapter.assess_frames(frames, ai.build_frame_prompt(window, frames, cues))
-        if reasoning is not None:
-            if cancelled.is_set():
-                raise CancelledError()
-            package = evidence_builder.build(window, transcript, options)
-            send("ai_progress", jobId=job_id, stage="reasoning",
-                 progress=_progress(index, total, 0.65), window=index, total=total)
-            raw = reasoning.assess_text(
-                ai.build_reasoning_prompt(window, raw, evidence_builder.render(package))
-            )
+                                int(options["segment_max_width"]),
+                                peak_ms=window.get("peak_ms"))
     else:
         package = evidence_builder.build(window, transcript, options)
-        send("ai_progress", jobId=job_id, stage="assessing",
-             progress=_progress(index, total, 0.2), window=index, total=total)
-        raw = adapter.assess_text(evidence_builder.prompt(package))
 
-    if cancelled.is_set():
-        raise CancelledError()
-    assessment = ai.parse_assessment(raw, window)
+    attempts = max(1, min(3, int(options.get("response_attempts", 2))))
+    correction = ""
+    assessment: dict[str, Any] | None = None
+    raw = ""
+    try:
+        for attempt in range(attempts):
+            if cancelled.is_set():
+                raise CancelledError()
+            if mode == NATIVE_VIDEO:
+                send("ai_progress", jobId=job_id, stage="assessing",
+                     progress=_progress(index, total, 0.4), window=index, total=total)
+                raw = adapter.assess_video(
+                    str(segment), ai.build_prompt(window, options) + correction
+                )
+            elif mode == SAMPLED_FRAMES:
+                send("ai_progress", jobId=job_id, stage="assessing",
+                     progress=_progress(index, total, 0.35), window=index, total=total)
+                raw = adapter.assess_frames(
+                    frames,
+                    ai.build_frame_prompt(window, frames, cues, options) + correction,
+                )
+                if reasoning is not None:
+                    if cancelled.is_set():
+                        raise CancelledError()
+                    send("ai_progress", jobId=job_id, stage="reasoning",
+                         progress=_progress(index, total, 0.65), window=index, total=total)
+                    raw = reasoning.assess_text(
+                        ai.build_reasoning_prompt(
+                            window, raw,
+                            evidence_builder.render(
+                                package or evidence_builder.build(window, transcript, options)
+                            ),
+                            options,
+                        ) + correction
+                    )
+            else:
+                send("ai_progress", jobId=job_id, stage="assessing",
+                     progress=_progress(index, total, 0.2), window=index, total=total)
+                raw = adapter.assess_text(
+                    evidence_builder.prompt(package, options) + correction
+                )
+            if cancelled.is_set():
+                raise CancelledError()
+            try:
+                assessment = ai.parse_assessment(
+                    raw, window, duration_ms=duration_ms or None, options=options
+                )
+                break
+            except ai.AssessmentError as error:
+                # A malformed reply is retried with the reason it was refused.
+                # If it stays invalid the window is rejected: Bread never
+                # invents a candidate from a reply it could not validate.
+                correction = (
+                    f"\n\nYour previous reply was rejected: {error}. Reply again with "
+                    "exactly one JSON object using the keys in the example above, "
+                    "with start <= peak <= end inside this window."
+                )
+                if attempt + 1 >= attempts:
+                    raise
+    finally:
+        if segment is not None:
+            segment.unlink(missing_ok=True)
+
+    if assessment is None:
+        raise ai.AssessmentError("The model returned no usable assessment.",
+                                 "no_assessment")
     item = ai.normalized_result(assessment, window, provider=provider,
                                 model=adapter.model, input_mode=mode, models=models)
     item["combinedScore"] = ai.fuse(int(window.get("local_score", 0)), assessment, options)
@@ -229,6 +282,12 @@ def assess_window(adapter, mode: str, source: str, info: dict[str, Any] | None,
     item["candidateId"] = window.get("candidate_id")
     item["origin"] = window.get("origin", "candidate")
     item["localScore"] = int(window.get("local_score") or 0)
+    item["local"] = bool(getattr(adapter.profile, "is_local", False))
+    if item["isHighlight"] and not ai.clipped_event_allowed(assessment, options):
+        # The user excluded this event type: keep the assessment as evidence but
+        # never let it become or promote a candidate.
+        item["isHighlight"] = False
+        item["filtered"] = "excluded_event"
     return item
 
 
@@ -270,7 +329,9 @@ def run(request: dict[str, Any], api_key: str, cancelled: threading.Event,
              message="AI analysis is turned off. Local analysis is unaffected.",
              provider=provider_label)
         return 1
-    if not api_key:
+    # A loopback endpoint (Ollama) authenticates nobody, so an empty key is the
+    # correct configuration for it. Every cloud provider still requires one.
+    if not api_key and profile.requires_key:
         send("error", jobId=job_id, code="missing_key",
              message=(f"No API key is stored for {provider_label}. Add one in AI "
                       "Providers and test the connection. Local analysis is unaffected."),
@@ -321,8 +382,11 @@ def run(request: dict[str, Any], api_key: str, cancelled: threading.Event,
     total = len(windows)
     send("ai_started", jobId=job_id, total=total, model=model,
          provider=provider_label, inputMode=mode,
-         inputModeLabel=INPUT_MODE_LABELS.get(mode, mode), models=models)
+         inputModeLabel=INPUT_MODE_LABELS.get(mode, mode), models=models,
+         local=profile.is_local, maxClips=int(options["max_clips"]))
     assessed = failed = rejected = 0
+    highlights = 0
+    max_clips = int(options["max_clips"])
     last_error = ""
 
     with tempfile.TemporaryDirectory(prefix="bread-ai-") as temporary_name:
@@ -335,7 +399,17 @@ def run(request: dict[str, Any], api_key: str, cancelled: threading.Event,
                                      info, window, transcript, temporary, options,
                                      cancelled, index, total, job_id,
                                      reasoning=reasoning,
-                                     candidates=request.get("candidates") or [])
+                                     candidates=request.get("candidates") or [],
+                                     duration_ms=int(request.get("durationMs") or 0))
+                # Windows are reviewed strongest-first, so the cap keeps the
+                # best-scored moments and never depends on iteration luck.
+                item["clipAllowed"] = True
+                if item.get("isHighlight"):
+                    if highlights >= max_clips:
+                        item["clipAllowed"] = False
+                        item["filtered"] = "clip_limit"
+                    else:
+                        highlights += 1
                 assessed += 1
                 send("ai_item", jobId=job_id, item=item)
             except CancelledError:
@@ -385,7 +459,8 @@ def run_probe(session: dict[str, Any], api_key: str) -> int:
         send("probe", ok=False, probe=probe, code="bad_request",
              message=f"Unknown capability test '{probe}'.")
         return 1
-    if not api_key:
+    profile = ProviderProfile.from_dict(session.get("provider"))
+    if not api_key and profile.requires_key:
         send("probe", ok=False, probe=probe, code="missing_key",
              message="No API key is stored for this provider. Save a key first.")
         return 1
@@ -410,7 +485,8 @@ def run_probe(session: dict[str, Any], api_key: str) -> int:
 
 
 def run_models(session: dict[str, Any], api_key: str) -> int:
-    if not api_key:
+    profile = ProviderProfile.from_dict(session.get("provider"))
+    if not api_key and profile.requires_key:
         send("models", ok=False, code="missing_key",
              message="No API key is stored for this provider. Save a key first.")
         return 1

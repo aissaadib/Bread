@@ -53,8 +53,12 @@ RESPONSE_SCHEMA: dict[str, Any] = {
     "properties": {
         "is_highlight": {"type": "BOOLEAN"},
         "event_type": {"type": "STRING", "enum": list(EVENT_TYPES)},
+        "category": {"type": "STRING"},
         "interest_score": {"type": "INTEGER"},
+        "confidence": {"type": "NUMBER", "nullable": True},
         "peak_offset_seconds": {"type": "NUMBER", "nullable": True},
+        "start_offset_seconds": {"type": "NUMBER", "nullable": True},
+        "end_offset_seconds": {"type": "NUMBER", "nullable": True},
         "reason": {"type": "STRING"},
         "visually_clear": {"type": "BOOLEAN"},
         "mostly_menu": {"type": "BOOLEAN"},
@@ -67,6 +71,16 @@ RESPONSE_SCHEMA: dict[str, Any] = {
     },
     "required": ["is_highlight", "event_type", "interest_score", "reason"],
 }
+
+#: A literal reply template. Small local models follow an example far more
+#: reliably than a prose schema description, and the keys must be exact or the
+#: reply is rejected.
+RESPONSE_TEMPLATE = (
+    '{"is_highlight": true, "event_type": "goal", "interest_score": 82, '
+    '"confidence": 0.82, "peak_offset_seconds": 8.5, '
+    '"start_offset_seconds": 5.0, "end_offset_seconds": 12.0, '
+    '"mostly_menu": false, "reason": "One sentence about what happens."}'
+)
 
 HIGHLIGHT_DEFINITION = (
     "A worthwhile gaming highlight is one self-contained moment where the outcome "
@@ -95,7 +109,23 @@ DEFAULTS: dict[str, Any] = {
     "max_retries": 3,
     "local_weight": 0.6,
     "ai_weight": 0.4,
+    # Detection preferences. They shape the prompt and the validation bounds;
+    # they never relax the checks themselves.
+    "max_clips": 5,
+    "min_clip_seconds": 3.0,
+    "max_clip_seconds": 30.0,
+    "sensitivity": 1,
+    "game_category": "",
+    "include_events": [],
+    "exclude_events": [],
+    "custom_instructions": "",
+    #: How many times one window's reply may be retried after failing validation.
+    "response_attempts": 2,
 }
+
+#: A valid category token for the include/exclude filters.
+def valid_event_token(value: str) -> bool:
+    return value in EVENT_TYPES
 
 
 class AssessmentError(ValueError):
@@ -136,6 +166,8 @@ def settings(config: dict[str, Any] | None) -> dict[str, Any]:
                     merged[key] = float(value)
             elif isinstance(value, str):
                 merged[key] = value
+            elif isinstance(default, list) and isinstance(value, (list, tuple, str)):
+                merged[key] = value
     merged["max_windows"] = max(1, min(12, int(merged["max_windows"])))
     merged["frames_per_window"] = max(1, min(8, int(merged["frames_per_window"])))
     merged["window_seconds"] = max(6.0, min(60.0, float(merged["window_seconds"])))
@@ -143,7 +175,36 @@ def settings(config: dict[str, Any] | None) -> dict[str, Any]:
         merged["window_seconds"], min(120.0, float(merged["segment_seconds"]))
     )
     merged["max_retries"] = max(0, min(6, int(merged["max_retries"])))
+    merged["response_attempts"] = max(1, min(3, int(merged["response_attempts"])))
+    merged["max_clips"] = max(1, min(20, int(merged["max_clips"])))
+    merged["min_clip_seconds"] = max(1.0, min(60.0, float(merged["min_clip_seconds"])))
+    merged["max_clip_seconds"] = max(
+        merged["min_clip_seconds"], min(120.0, float(merged["max_clip_seconds"]))
+    )
+    merged["sensitivity"] = max(0, min(2, int(merged["sensitivity"])))
+    merged["game_category"] = str(merged.get("game_category") or "").strip()[:80]
+    merged["custom_instructions"] = str(
+        merged.get("custom_instructions") or ""
+    ).strip()[:400]
+    for key in ("include_events", "exclude_events"):
+        merged[key] = _event_list(merged.get(key))
     return merged
+
+
+def _event_list(value: Any) -> list[str]:
+    """Normalize a category filter to known event tokens, order preserved."""
+    if isinstance(value, str):
+        items = [part for part in value.replace(";", ",").split(",")]
+    elif isinstance(value, (list, tuple)):
+        items = [str(part) for part in value]
+    else:
+        return []
+    cleaned: list[str] = []
+    for item in items:
+        token = item.strip().lower()
+        if token and valid_event_token(token) and token not in cleaned and token != "none":
+            cleaned.append(token)
+    return cleaned
 
 
 def _clamp(value: float, minimum: float, maximum: float) -> float:
@@ -269,7 +330,54 @@ def _overlaps(left: dict[str, Any], right: dict[str, Any]) -> bool:
     return (end - start) >= shorter * 0.5
 
 
-def build_prompt(window: dict[str, Any]) -> str:
+def preferences_block(options: dict[str, Any] | None = None) -> str:
+    """The user's detection preferences, rendered for the prompt.
+
+    Every line is a constraint on the *judgement*. Nothing here can make Bread
+    accept an unvalidated timestamp.
+    """
+    config = settings(options)
+    lines: list[str] = []
+    if config["game_category"]:
+        lines.append(
+            f"Game or genre: {config['game_category']}. Judge events in that context."
+        )
+    if config["include_events"]:
+        wanted = ", ".join(EVENT_LABELS.get(token, token)
+                           for token in config["include_events"])
+        lines.append(f"Only these event types are wanted: {wanted}.")
+    if config["exclude_events"]:
+        unwanted = ", ".join(EVENT_LABELS.get(token, token)
+                             for token in config["exclude_events"])
+        lines.append(f"Never return these event types: {unwanted}.")
+    sensitivity = int(config["sensitivity"])
+    if sensitivity == 0:
+        lines.append(
+            "Sensitivity: strict. Only return a highlight when the outcome clearly "
+            "changes; leave ambiguous moments out."
+        )
+    elif sensitivity == 2:
+        lines.append(
+            "Sensitivity: eager. Include smaller but still deliberate moments; never "
+            "include ordinary traversal, menus or loading."
+        )
+    else:
+        lines.append("Sensitivity: balanced.")
+    lines.append(
+        f"A clip should be {round(float(config['min_clip_seconds']))} to "
+        f"{round(float(config['max_clip_seconds']))} seconds of the recording."
+    )
+    lines.append(
+        f"Return at most {int(config['max_clips'])} highlight(s); fewer, or none, is "
+        "a valid answer."
+    )
+    if config["custom_instructions"]:
+        lines.append(f"Additional instructions: {config['custom_instructions']}")
+    return "".join(f"- {line}\n" for line in lines)
+
+
+def build_prompt(window: dict[str, Any],
+                 options: dict[str, Any] | None = None) -> str:
     """Explicit instructions; deliberately not "find viral moments"."""
     local_note = ""
     if window.get("origin") == "candidate" and window.get("local_signals"):
@@ -285,6 +393,8 @@ def build_prompt(window: dict[str, Any]) -> str:
         "Rules:\n"
         "- peak_offset_seconds is the single most interesting instant, measured in "
         "seconds from the start of this segment (0 = first frame).\n"
+        "- start_offset_seconds and end_offset_seconds bracket the clip to share and "
+        "must satisfy start <= peak <= end inside this segment.\n"
         "- If nothing worthwhile happens, set is_highlight to false, interest_score "
         "below 25, and peak_offset_seconds to null.\n"
         "- Set mostly_menu to true when the segment is menus, lobbies, loading "
@@ -293,17 +403,24 @@ def build_prompt(window: dict[str, Any]) -> str:
         "(x and y between 0 and 1) when a single focus exists.\n"
         "- reason is one sentence about what actually happens, with no speculation "
         "about anything outside this segment.\n"
-        "- Output JSON that matches the provided schema."
+        "- Output JSON that matches the provided schema.\n"
+        "\nReply with exactly one JSON object using these exact keys, and no other "
+        "text. Numbers below are examples:\n"
+        f"{RESPONSE_TEMPLATE}\n"
+        "\nPreferences for this recording:\n"
+        f"{preferences_block(options)}"
         f"{local_note}"
     )
 
 
 def build_frame_prompt(window: dict[str, Any], frames: list[dict[str, Any]],
-                       transcript_cues: list[dict[str, Any]] | None = None) -> str:
+                       transcript_cues: list[dict[str, Any]] | None = None,
+                       options: dict[str, Any] | None = None) -> str:
     """Prompt for sampled-frame analysis: a few stills, not continuous video."""
     start_ms = int(window["start_ms"])
     times = ", ".join(
-        f"{round((int(frame['timestampMs']) - start_ms) / 1000.0, 2)}s"
+        f"{round((int(frame['timestampMs']) - start_ms) / 1000.0, 2)}s "
+        f"(recording {round(int(frame['timestampMs']) / 1000.0, 2)}s)"
         for frame in frames
     )
     cues = ""
@@ -319,13 +436,20 @@ def build_frame_prompt(window: dict[str, Any], frames: list[dict[str, Any]],
         "gaming recording. The frames are not continuous video and you cannot hear "
         "audio, so judge only what is visible plus the text evidence below.\n\n"
         f"{HIGHLIGHT_DEFINITION}\n\n"
-        f"The window runs {round((int(window['end_ms']) - start_ms) / 1000.0, 2)}s. "
-        f"The attached images are at window offsets: {times} (in the order attached).\n"
+        f"The window runs {round((int(window['end_ms']) - start_ms) / 1000.0, 2)}s, "
+        f"starting at {round(start_ms / 1000.0, 2)}s in the recording. "
+        f"The attached images are at: {times} (in the order attached).\n"
         + (f"Local detector signals: {signals}.\n" if signals else "")
         + cues
+        + "\nPreferences for this recording:\n"
+        + preferences_block(options)
         + "\nRules:\n"
         "- peak_offset_seconds is the most interesting instant, in seconds from the "
         "start of this window (0 = window start).\n"
+        "- start_offset_seconds and end_offset_seconds bracket the clip you would "
+        "share. They must satisfy start <= peak <= end and stay inside this window.\n"
+        "- The frames are stills, so place the peak on the frame closest to the "
+        "event and widen the clip to cover what leads into it and what follows.\n"
         "- If the frames show menus, lobbies, loading screens or inventories, set "
         "mostly_menu to true.\n"
         "- If nothing worthwhile is visible, set is_highlight to false and "
@@ -334,12 +458,18 @@ def build_frame_prompt(window: dict[str, Any], frames: list[dict[str, Any]],
         "single focus is visible.\n"
         "- reason is one sentence about what is visible in the frames, with no "
         "speculation beyond them.\n"
-        "- Output only JSON matching the provided schema."
+        "\nReply with exactly one JSON object using these exact keys, and no other "
+        "text and no duplicate keys. Numbers below are examples:\n"
+        f"{RESPONSE_TEMPLATE}\n"
+        "- event_type must be one of: "
+        + ", ".join(EVENT_TYPES)
+        + ".\n- interest_score is 0-100; confidence is 0.0-1.0."
     )
 
 
 def build_reasoning_prompt(window: dict[str, Any], visual_note: str,
-                           evidence_text: str) -> str:
+                           evidence_text: str,
+                           options: dict[str, Any] | None = None) -> str:
     """Second pass: a text model reasons over the vision model's observation."""
     return (
         "You are the final judge for one short segment of a gaming recording. Another "
@@ -357,7 +487,11 @@ def build_reasoning_prompt(window: dict[str, Any], visual_note: str,
         "interest_score below 25.\n"
         "- reason is one grounded sentence and must not invent details that are not "
         "in the observation or the evidence.\n"
-        "- Output only JSON matching the provided schema."
+        "\nReply with exactly one JSON object using these exact keys, and no other "
+        "text. Numbers below are examples:\n"
+        f"{RESPONSE_TEMPLATE}\n"
+        "\nPreferences for this recording:\n"
+        f"{preferences_block(options)}"
     )
 
 
@@ -372,8 +506,15 @@ def normalized_result(assessment: dict[str, Any], window: dict[str, Any], *,
         "origin": window.get("origin", "candidate"),
         "isHighlight": assessment["is_highlight"],
         "eventType": assessment["event_type"],
+        "category": assessment.get("category", assessment["event_type"]),
         "interestScore": assessment["interest_score"],
+        "confidence": assessment.get("confidence", assessment["interest_score"]),
         "peakMs": assessment["peak_ms"],
+        "clipStartMs": (assessment.get("clip_start_ms") if assessment.get("clip_start_ms") is not None
+                        else int(window["start_ms"])),
+        "clipEndMs": (assessment.get("clip_end_ms") if assessment.get("clip_end_ms") is not None
+                      else int(window["end_ms"])),
+        "provenance": "ai",
         "peakOffsetSeconds": (None if assessment["peak_ms"] is None else
                               round((assessment["peak_ms"] - int(window["start_ms"]))
                                     / 1000.0, 2)),
@@ -407,13 +548,35 @@ def _strip_fences(text: str) -> str:
     return cleaned.strip()
 
 
+def _number(value: Any) -> float | None:
+    """A finite number, or None. Booleans are not numbers here."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    as_float = float(value)
+    if as_float != as_float or as_float in (float("inf"), float("-inf")):
+        return None
+    return as_float
+
+
+def _offset_ms(payload: dict[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        value = _number(payload.get(key))
+        if value is not None:
+            return value
+    return None
+
+
 def parse_assessment(
-    payload: Any, window: dict[str, Any]
+    payload: Any, window: dict[str, Any], *, duration_ms: int | None = None,
+    options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate a model reply and convert it to absolute timestamps.
 
-    Every failure mode raises ``AssessmentError`` so the caller can record the
-    rejection instead of inventing evidence.
+    The model only ever returns *window-relative* offsets. Absolute times are
+    computed here, from the window Bread created, so a hallucinated or copied
+    timestamp cannot escape validation. Every failure mode raises
+    ``AssessmentError`` so the caller records the rejection instead of inventing
+    evidence.
     """
     if isinstance(payload, str):
         text = _strip_fences(payload)
@@ -432,16 +595,27 @@ def parse_assessment(
 
     raw_score = payload.get("interest_score")
     if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+        # ``confidence`` is a documented field of the same schema; when the model
+        # supplies only that, it is the same 0-100 judgement.
+        fallback = payload.get("confidence")
+        if not isinstance(fallback, bool) and isinstance(fallback, (int, float)):
+            raw_score = (float(fallback) * 100.0 if float(fallback) <= 1.0
+                         else float(fallback))
+    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
         raise AssessmentError("The model reply has no numeric interest_score.",
                               "missing_interest_score")
     interest = int(round(_clamp(float(raw_score), 0.0, 100.0)))
 
     event_type = payload.get("event_type")
     if not isinstance(event_type, str) or not event_type.strip():
-        raise AssessmentError("The model reply has no event_type.", "missing_event_type")
-    event_type = event_type.strip().lower()
-    if event_type not in EVENT_TYPES:
+        # The category is descriptive, so an absent one becomes the documented
+        # "other" bucket instead of inventing a type or discarding a valid
+        # timestamp judgement.
         event_type = "other"
+    else:
+        event_type = event_type.strip().lower()
+        if event_type not in EVENT_TYPES:
+            event_type = "other"
 
     reason = payload.get("reason")
     reason = reason.strip()[:400] if isinstance(reason, str) else ""
@@ -449,19 +623,85 @@ def parse_assessment(
     start_ms = int(window["start_ms"])
     end_ms = int(window["end_ms"])
     duration_seconds = max(0.001, (end_ms - start_ms) / 1000.0)
+    config = settings(options)
+    limit_ms: int | None = None
+    if duration_ms is not None and int(duration_ms) > 0:
+        limit_ms = int(duration_ms)
+        if end_ms > limit_ms:
+            raise AssessmentError(
+                "The analysis window extends past the end of the recording.",
+                "window_out_of_bounds",
+            )
 
-    offset = payload.get("peak_offset_seconds")
+    def to_ms(offset_seconds: float) -> int:
+        return int(round(start_ms + offset_seconds * 1000.0))
+
+    # A model may round past a window edge or misremember a frame time. Up to a
+    # quarter of the window (bounded to 1-3 s) that is rounding and is clamped;
+    # anything further is an impossible timestamp and Bread rejects it.
+    tolerance_ms = int(min(3000.0, max(1000.0, (end_ms - start_ms) * 0.25)))
+
+    peak_offset = _offset_ms(payload, "peak_offset_seconds", "peakOffsetSeconds")
     peak_ms: int | None = None
-    if offset is not None and not isinstance(offset, bool) and isinstance(offset, (int, float)):
-        clamped = _clamp(float(offset), 0.0, duration_seconds)
-        peak_ms = int(round(start_ms + clamped * 1000.0))
-        peak_ms = int(_clamp(peak_ms, start_ms, end_ms))
+    if peak_offset is not None:
+        raw_peak = to_ms(peak_offset)
+        if raw_peak < start_ms - tolerance_ms or raw_peak > end_ms + tolerance_ms:
+            raise AssessmentError(
+                f"peak_offset_seconds ({peak_offset}s) is outside the reviewed window "
+                f"({round(duration_seconds, 2)}s).",
+                "peak_out_of_bounds",
+            )
+        peak_ms = int(_clamp(raw_peak, start_ms, end_ms))
+        if limit_ms is not None:
+            peak_ms = min(peak_ms, limit_ms)
 
     if is_highlight and peak_ms is None:
         raise AssessmentError(
             "The model marked a highlight without a usable peak_offset_seconds.",
             "missing_peak",
         )
+
+    clip_start_ms: int | None = None
+    clip_end_ms: int | None = None
+    if is_highlight and peak_ms is not None:
+        raw_start = _offset_ms(payload, "start_offset_seconds", "startOffsetSeconds")
+        raw_end = _offset_ms(payload, "end_offset_seconds", "endOffsetSeconds")
+        slack = tolerance_ms / 1000.0
+        if raw_start is not None and raw_start < -slack:
+            raise AssessmentError("start_offset_seconds is before the window start.",
+                                  "start_out_of_bounds")
+        if raw_end is not None and raw_end > duration_seconds + slack:
+            raise AssessmentError("end_offset_seconds is past the window end.",
+                                  "end_out_of_bounds")
+        clip_start = (to_ms(raw_start) if raw_start is not None
+                      else peak_ms - int(round(float(config["pre_roll_seconds"]) * 1000)))
+        clip_end = (to_ms(raw_end) if raw_end is not None
+                    else peak_ms + int(round(float(config["post_roll_seconds"]) * 1000)))
+        if clip_start > peak_ms + tolerance_ms or clip_end < peak_ms - tolerance_ms:
+            raise AssessmentError(
+                "The clip timestamps are not ordered as start <= peak <= end.",
+                "invalid_timestamps",
+            )
+        clip_start_ms = int(_clamp(clip_start, start_ms, end_ms))
+        clip_end_ms = int(_clamp(clip_end, start_ms, end_ms))
+        clip_start_ms = min(clip_start_ms, peak_ms)
+        clip_end_ms = max(clip_end_ms, peak_ms)
+        if clip_end_ms <= clip_start_ms:
+            raise AssessmentError(
+                "The returned clip has no positive duration.", "zero_duration"
+            )
+        if limit_ms is not None and clip_end_ms > limit_ms:
+            raise AssessmentError(
+                "The returned clip extends past the end of the recording.",
+                "clip_out_of_bounds",
+            )
+        clip_seconds = (clip_end_ms - clip_start_ms) / 1000.0
+        if clip_seconds > float(config["max_clip_seconds"]) + 0.5:
+            raise AssessmentError(
+                f"The returned clip is {round(clip_seconds, 1)}s, longer than the "
+                f"configured {round(float(config['max_clip_seconds']))}s maximum.",
+                "clip_too_long",
+            )
 
     focus = payload.get("visual_focus")
     focus_x: float | None = None
@@ -476,17 +716,119 @@ def parse_assessment(
             focus_x = round(float(raw_x), 4)
             focus_y = round(float(raw_y), 4)
 
+    raw_confidence = _number(payload.get("confidence"))
+    confidence = interest
+    if raw_confidence is not None:
+        # Accept either a 0-1 probability or a 0-100 score, normalized to 0-100.
+        confidence = int(round(_clamp(
+            raw_confidence * 100.0 if raw_confidence <= 1.0 else raw_confidence, 0.0, 100.0
+        )))
+
+    category = payload.get("category")
+    if isinstance(category, str) and category.strip():
+        token = category.strip().lower()
+        if valid_event_token(token) and token != "none":
+            event_type = token
+
     return {
         "is_highlight": is_highlight,
         "event_type": event_type if is_highlight else "none",
+        "category": event_type if is_highlight else "none",
         "interest_score": interest,
+        "confidence": confidence,
         "peak_ms": peak_ms,
+        "clip_start_ms": clip_start_ms,
+        "clip_end_ms": clip_end_ms,
         "reason": reason,
         "mostly_menu": bool(payload.get("mostly_menu")) if isinstance(
             payload.get("mostly_menu"), bool) else None,
         "focus_x": focus_x,
         "focus_y": focus_y,
     }
+
+
+def clipped_event_allowed(assessment: dict[str, Any],
+                          options: dict[str, Any] | None = None) -> bool:
+    """Apply the user's include/exclude filters to a validated assessment."""
+    if not assessment.get("is_highlight"):
+        return False
+    config = settings(options)
+    event_type = str(assessment.get("event_type") or "other")
+    if event_type in config["exclude_events"]:
+        return False
+    if config["include_events"] and event_type not in config["include_events"]:
+        return False
+    return True
+
+
+def _clip_bounds(item: dict[str, Any]) -> tuple[int, int]:
+    """Clip bounds from either the snake_case assessment or the camelCase result."""
+    start = _pick(item, "clip_start_ms", "clipStartMs", 0)
+    end = _pick(item, "clip_end_ms", "clipEndMs", 0)
+    return int(start or 0), int(end or 0)
+
+
+def overlap_ratio(left: dict[str, Any], right: dict[str, Any]) -> float:
+    """Shared duration over the shorter clip, in 0..1.
+
+    Used both to merge duplicate detections across windows and to avoid
+    persisting the same moment twice when a job is retried.
+    """
+    left_start, left_end = _clip_bounds(left)
+    right_start, right_end = _clip_bounds(right)
+    shared = min(left_end, right_end) - max(left_start, right_start)
+    if shared <= 0:
+        return 0.0
+    shorter = min(left_end - left_start, right_end - right_start)
+    if shorter <= 0:
+        return 0.0
+    return shared / shorter
+
+
+def merge_candidates(
+    items: list[dict[str, Any]], max_overlap: float = 0.6
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministically fold overlapping highlights into one.
+
+    Order is by combined score, then peak time, then window start, so the same
+    input always produces the same output. The first item wins its overlap
+    group; later duplicates are returned separately instead of being dropped
+    silently, so the caller can report them.
+    """
+    def highlight(item: dict[str, Any]) -> bool:
+        return bool(_pick(item, "is_highlight", "isHighlight", False))
+
+    def score(item: dict[str, Any]) -> int:
+        return int(_pick(item, "combinedScore", "combined_score", 0) or 0)
+
+    highlights = [item for item in items if highlight(item)]
+    others = [item for item in items if not highlight(item)]
+    ordered = sorted(
+        highlights,
+        key=lambda item: (
+            -score(item),
+            int(_pick(item, "peakMs", "peak_ms", 0) or 0),
+            int(_pick(item, "windowStartMs", "window_start_ms", 0) or 0),
+        ),
+    )
+    kept: list[dict[str, Any]] = []
+    merged: list[dict[str, Any]] = []
+    for item in ordered:
+        duplicate = next(
+            (existing for existing in kept
+             if overlap_ratio(existing, item) >= max_overlap), None,
+        )
+        if duplicate is not None:
+            if score(item) > score(duplicate):
+                duplicate["mergedPeaks"] = [
+                    *(duplicate.get("mergedPeaks") or []),
+                    int(_pick(item, "peakMs", "peak_ms", 0) or 0),
+                ]
+            merged.append(item)
+            continue
+        kept.append(item)
+    kept.sort(key=lambda item: int(_pick(item, "peakMs", "peak_ms", 0) or 0))
+    return kept + others, merged
 
 
 def fuse(local_score: int, assessment: dict[str, Any] | None,

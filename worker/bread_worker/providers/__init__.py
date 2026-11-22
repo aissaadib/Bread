@@ -21,9 +21,11 @@ from .base import (
     IMAGE_INPUT,
     TEXT_INPUT,
     CancelledError,
+    LocalServiceUnavailableError,
     MissingKeyError,
     ProviderAdapter,
     ProviderError,
+    is_local_endpoint,
     ProviderProfile,
     RateLimitedError,
     Transport,
@@ -32,6 +34,7 @@ from .base import (
 )
 from .gemini_adapter import GEMINI_MODELS, GeminiAdapter
 from .groq import DEFAULT_BASE_URL as GROQ_BASE_URL, GROQ_MODELS, GroqAdapter
+from .ollama import DEFAULT_BASE_URL as OLLAMA_BASE_URL, OllamaAdapter
 from .openai_compat import OpenAICompatAdapter
 
 
@@ -77,6 +80,23 @@ def provider_catalog() -> dict[str, Any]:
                 "documentation": "https://console.groq.com/docs/overview",
             },
             {
+                "kind": "ollama",
+                "label": "Ollama (local)",
+                "protocol": "chat_completions",
+                "protocols": ["chat_completions"],
+                "baseUrl": OLLAMA_BASE_URL,
+                "baseUrlEditable": True,
+                "capabilities": [TEXT_INPUT, IMAGE_INPUT, "STRUCTURED_JSON"],
+                "models": [],
+                "requiresKey": False,
+                "note": (
+                    "Runs on this machine: no account, no key and nothing leaves the "
+                    "device. Model capabilities are read from the Ollama server, so a "
+                    "text-only model is never treated as vision-capable."
+                ),
+                "documentation": "https://docs.ollama.com/api",
+            },
+            {
                 "kind": "custom",
                 "label": "Custom OpenAI-compatible",
                 "protocol": "chat_completions",
@@ -103,6 +123,8 @@ def create_adapter(profile: ProviderProfile, api_key: str, *,
         return GeminiAdapter(profile, api_key, transport=transport, sleep=sleep)
     if kind == "groq":
         return GroqAdapter(profile, api_key, transport=transport, sleep=sleep)
+    if kind == "ollama":
+        return OllamaAdapter(profile, api_key, transport=transport, sleep=sleep)
     if kind == "custom":
         return OpenAICompatAdapter(profile, api_key, transport=transport, sleep=sleep)
     raise ProviderError(
@@ -115,6 +137,8 @@ def create_adapter(profile: ProviderProfile, api_key: str, *,
 __all__ = [
     "GEMINI_MODELS",
     "GROQ_MODELS",
+    "OLLAMA_BASE_URL",
+    "OllamaAdapter",
     "CancelledError",
     "MissingKeyError",
     "ProviderAdapter",

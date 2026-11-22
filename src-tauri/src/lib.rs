@@ -1,7 +1,9 @@
 mod ai;
 mod credentials;
+mod download;
 mod exports;
 mod logic;
+mod postiz;
 mod storage;
 mod workers;
 
@@ -28,6 +30,7 @@ pub(crate) struct AppState {
     pub(crate) database: Mutex<Database>,
     pub(crate) workers: Mutex<HashMap<String, ChildStdin>>,
     pub(crate) export: Mutex<Option<exports::ActiveExport>>,
+    pub(crate) download: Mutex<Option<download::ActiveDownload>>,
     pub(crate) ai: Mutex<Option<ai::ActiveAi>>,
     pub(crate) data_dir: PathBuf,
 }
@@ -124,6 +127,71 @@ fn open_short_export(state: State<'_, Arc<AppState>>, export_id: String) -> Resu
 #[tauri::command]
 fn reveal_short_export(state: State<'_, Arc<AppState>>, export_id: String) -> Result<(), String> {
     exports::open_export(state.inner(), &export_id, true)
+}
+
+#[tauri::command]
+async fn probe_media_url(app: AppHandle, state: State<'_, Arc<AppState>>, url: String)
+    -> Result<download::ProbeResult, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || download::probe(&app, &state, &url))
+        .await.map_err(|error| format!("URL inspection task failed: {error}"))?
+}
+
+#[tauri::command]
+fn start_url_download(app: AppHandle, state: State<'_, Arc<AppState>>,
+                      request: download::StartDownloadRequest)
+    -> Result<download::StartDownloadResult, String> {
+    download::start(&app, state.inner(), request)
+}
+
+#[tauri::command]
+fn cancel_url_download(state: State<'_, Arc<AppState>>, job_id: String) -> Result<(), String> {
+    download::cancel(state.inner(), &job_id)
+}
+
+#[tauri::command]
+fn postiz_state(state: State<'_, Arc<AppState>>) -> Result<postiz::PostizState, String> {
+    postiz::state_snapshot(state.inner())
+}
+
+#[tauri::command]
+fn postiz_connect(state: State<'_, Arc<AppState>>, base_url: String, key: String)
+    -> Result<postiz::PostizState, String> {
+    postiz::connect(state.inner(), &base_url, &key)
+}
+
+#[tauri::command]
+fn postiz_disconnect(state: State<'_, Arc<AppState>>) -> Result<postiz::PostizState, String> {
+    postiz::disconnect(state.inner())
+}
+
+#[tauri::command]
+fn postiz_channels(state: State<'_, Arc<AppState>>) -> Result<Vec<Value>, String> {
+    postiz::channels(state.inner())
+}
+
+#[tauri::command]
+fn postiz_publish(app: AppHandle, state: State<'_, Arc<AppState>>, request: postiz::PublishRequest)
+    -> Result<storage::Publication, String> {
+    postiz::publish(&app, state.inner(), request)
+}
+
+#[tauri::command]
+fn postiz_publications(state: State<'_, Arc<AppState>>, export_id: Option<String>)
+    -> Result<Vec<storage::Publication>, String> {
+    postiz::publications(state.inner(), export_id.as_deref())
+}
+
+#[tauri::command]
+fn postiz_refresh_publication(state: State<'_, Arc<AppState>>, publication_id: String)
+    -> Result<storage::Publication, String> {
+    postiz::refresh(state.inner(), &publication_id)
+}
+
+#[tauri::command]
+fn postiz_delete_publication(state: State<'_, Arc<AppState>>, publication_id: String)
+    -> Result<storage::Publication, String> {
+    postiz::delete(state.inner(), &publication_id)
 }
 
 #[tauri::command]
@@ -553,6 +621,7 @@ pub fn run() {
                 database: Mutex::new(database),
                 workers: Mutex::new(HashMap::new()),
                 export: Mutex::new(None),
+                download: Mutex::new(None),
                 ai: Mutex::new(None),
                 data_dir,
             }));
@@ -565,6 +634,10 @@ pub fn run() {
             ai_state, ai_save_provider, ai_delete_provider, ai_set_active_provider,
             ai_store_provider_key, ai_clear_provider_key, ai_test_provider,
             ai_provider_models, ai_save_settings, start_ai_analysis, cancel_ai_analysis,
+            probe_media_url, start_url_download, cancel_url_download,
+            postiz_state, postiz_connect, postiz_disconnect, postiz_channels,
+            postiz_publish, postiz_publications, postiz_refresh_publication,
+            postiz_delete_publication,
         ])
         .run(tauri::generate_context!())
         .expect("Bread desktop runtime failed");

@@ -70,6 +70,28 @@ INPUT_MODE_NOTES = {
 
 PROTOCOLS = ("chat_completions", "responses", "gemini_native")
 
+#: Loopback hosts that may run without credentials. A local server such as
+#: Ollama authenticates nobody, so Bread must not invent a key for it; a cloud
+#: endpoint always requires one.
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def is_local_endpoint(url: str) -> bool:
+    """True for a plain-http URL on this machine's loopback interface."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "http":
+        return False
+    host = (parts.hostname or "").strip().strip("[]").lower()
+    return host in LOCAL_HOSTS
+
 #: Status codes worth retrying with backoff.
 RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 
@@ -97,6 +119,13 @@ class ProviderError(RuntimeError):
 class MissingKeyError(ProviderError):
     def __init__(self, message: str = "No API key is stored for this provider."):
         super().__init__(message, code="missing_key")
+
+
+class LocalServiceUnavailableError(ProviderError):
+    """A local inference server is not answering. Nothing else is retried for it."""
+
+    def __init__(self, message: str):
+        super().__init__(message, code="local_service_unavailable", retryable=True)
 
 
 class AuthError(ProviderError):
@@ -182,6 +211,15 @@ class ProviderProfile:
     def supports(self, capability: str) -> bool:
         return capability in self.capabilities
 
+    @property
+    def is_local(self) -> bool:
+        return is_local_endpoint(self.base_url)
+
+    @property
+    def requires_key(self) -> bool:
+        """Local loopback endpoints are keyless; everything else needs a key."""
+        return not self.is_local
+
 
 def resolve_input_mode(profile: ProviderProfile, requested: str | None) -> str:
     """Pick the analysis mode, or refuse instead of silently degrading.
@@ -235,8 +273,10 @@ class ProviderAdapter:
                  transport: Transport | None = None,
                  sleep: Callable[[float], None] = time.sleep):
         key = (api_key or "").strip()
-        if not key:
+        if not key and profile.requires_key:
             raise MissingKeyError()
+        # A keyless local endpoint keeps an empty key: adapters must then send no
+        # Authorization header at all rather than a placeholder credential.
         self._api_key = key
         self._sleep = sleep
         self.profile = profile
@@ -341,6 +381,16 @@ def classify_status(provider: str, status: int, detail: str, model: str,
         f"{provider} request failed (HTTP {status}).{suffix}".strip(),
         code="http_error", status=status,
     )
+
+
+def classify_transport_error(provider: str, error: Exception, url: str) -> ProviderError:
+    """A connection failure to a local server is not a network outage."""
+    detail = str(error)
+    if "refused" in detail.lower() or "actively refused" in detail.lower():
+        return LocalServiceUnavailableError(
+            f"{provider} is not running at {url}. Start it, then test the connection again."
+        )
+    return NetworkError(f"Network error contacting the provider: {detail}")
 
 
 def retry_after_seconds(headers: dict[str, str]) -> float | None:

@@ -53,8 +53,14 @@ const PROBES: { key: "text" | "image" | "video"; label: string; capability: stri
 const KIND_LABELS: Record<string, string> = {
   gemini: "Gemini",
   groq: "Groq",
+  ollama: "Ollama (local)",
   custom: "OpenAI-compatible",
 };
+
+/** A loopback provider authenticates nobody, so it must never ask for a key. */
+function needsKey(profile: Pick<AiProviderProfile, "baseUrl">): boolean {
+  return !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(profile.baseUrl.trim());
+}
 
 type AiRun = {
   jobId: string | null;
@@ -337,6 +343,10 @@ export default function AiProviders({ targetJobId, targetReady, onChanged }: Pro
     setError(null);
     setNotice(null);
     try {
+      if (!needsKey(draft)) {
+        setError("This provider runs on this machine and needs no API key.");
+        return;
+      }
       const next = await invoke<AiState>("ai_store_provider_key", { id: draft.id, key: value });
       setState(next);
       const updated = next.profiles.find((profile) => profile.id === draft.id);
@@ -406,7 +416,24 @@ export default function AiProviders({ targetJobId, targetReady, onChanged }: Pro
     }
   }
 
-  async function saveSettings(patch: Partial<Pick<AiState, "enabled" | "maxWindows" | "framesPerWindow" | "consentAccepted">>) {
+  async function saveSettings(
+    patch: Partial<
+      Pick<
+        AiState,
+        | "enabled"
+        | "maxWindows"
+        | "framesPerWindow"
+        | "consentAccepted"
+        | "maxClips"
+        | "clipSeconds"
+        | "sensitivity"
+        | "gameCategory"
+        | "includeEvents"
+        | "excludeEvents"
+        | "customInstructions"
+      >
+    >,
+  ) {
     if (!state) return;
     setBusy("settings");
     setError(null);
@@ -418,6 +445,13 @@ export default function AiProviders({ targetJobId, targetReady, onChanged }: Pro
             maxWindows: patch.maxWindows ?? state.maxWindows,
             framesPerWindow: patch.framesPerWindow ?? state.framesPerWindow,
             consentAccepted: patch.consentAccepted ?? state.consentAccepted,
+            maxClips: patch.maxClips ?? state.maxClips,
+            clipSeconds: patch.clipSeconds ?? state.clipSeconds,
+            sensitivity: patch.sensitivity ?? state.sensitivity,
+            gameCategory: patch.gameCategory ?? state.gameCategory,
+            includeEvents: patch.includeEvents ?? state.includeEvents,
+            excludeEvents: patch.excludeEvents ?? state.excludeEvents,
+            customInstructions: patch.customInstructions ?? state.customInstructions,
           },
         }),
       );
@@ -425,6 +459,23 @@ export default function AiProviders({ targetJobId, targetReady, onChanged }: Pro
       setError(friendlyError(reason));
     } finally {
       setBusy(null);
+    }
+  }
+
+  /** any → include → exclude → any, persisted immediately. */
+  function cycleEvent(id: string) {
+    if (!state) return;
+    if (state.includeEvents.includes(id)) {
+      void saveSettings({
+        includeEvents: state.includeEvents.filter((item) => item !== id),
+        excludeEvents: [...state.excludeEvents, id],
+      });
+    } else if (state.excludeEvents.includes(id)) {
+      void saveSettings({
+        excludeEvents: state.excludeEvents.filter((item) => item !== id),
+      });
+    } else {
+      void saveSettings({ includeEvents: [...state.includeEvents, id] });
     }
   }
 
@@ -473,6 +524,7 @@ export default function AiProviders({ targetJobId, targetReady, onChanged }: Pro
   }
 
   const activeStatus = active ? statusInfo(active.status) : { label: "NO PROVIDER", tone: "empty" };
+  const activeNeedsKey = active ? needsKey(active) : true;
 
   return (
     <section className="ai-section" aria-labelledby="ai-title">
@@ -715,11 +767,16 @@ export default function AiProviders({ targetJobId, targetReady, onChanged }: Pro
           <div className="editor-section">
             <div className="control-label">
               <span>API key</span>
-              <span className={`status-chip ${draft.hasKey ? "tone-ok" : "tone-empty"}`}>
-                {draft.hasKey ? "STORED SECURELY" : "NO KEY"}
+              <span className={`status-chip ${draft.hasKey || !needsKey(draft) ? "tone-ok" : "tone-empty"}`}>
+                {!needsKey(draft) ? "NOT REQUIRED" : draft.hasKey ? "STORED SECURELY" : "NO KEY"}
               </span>
             </div>
-            {draft.id ? (
+            {!needsKey(draft) ? (
+              <p className="ai-hint">
+                This endpoint is on this machine, so it needs no key. Bread sends no Authorization header to a
+                local server and stores nothing for it.
+              </p>
+            ) : draft.id ? (
               <>
                 <p className="ai-hint">
                   Stored in the Windows Credential Manager under this profile only. It is never written to the database,
@@ -763,7 +820,7 @@ export default function AiProviders({ targetJobId, targetReady, onChanged }: Pro
                     <button
                       className="ghost-button"
                       type="button"
-                      disabled={!draft.id || dirty || busy === `probe:${item.key}` || !draft.hasKey}
+                      disabled={!draft.id || dirty || busy === `probe:${item.key}` || (needsKey(draft) && !draft.hasKey)}
                       onClick={() => void probe(item.key)}
                     >
                       {busy === `probe:${item.key}` ? "Testing…" : item.label}
@@ -782,10 +839,17 @@ export default function AiProviders({ targetJobId, targetReady, onChanged }: Pro
               })}
             </div>
             {dirty && <p className="ai-hint">Save your changes before testing this provider.</p>}
-            {!dirty && draft.id && !draft.hasKey && <p className="ai-hint">Add a key to run capability tests.</p>}
+            {!dirty && draft.id && needsKey(draft) && !draft.hasKey && (
+              <p className="ai-hint">Add a key to run capability tests.</p>
+            )}
             {draft.id && (
               <div className="ai-actions">
-                <button className="text-button" type="button" disabled={busy === "models" || !draft.hasKey} onClick={() => void discoverModels()}>
+                <button
+                  className="text-button"
+                  type="button"
+                  disabled={busy === "models" || (needsKey(draft) && !draft.hasKey)}
+                  onClick={() => void discoverModels()}
+                >
                   {busy === "models" ? "Reading models…" : "Find available models"}
                 </button>
                 {models && <span className="ai-hint">{models.length} model(s) reported by the provider; type one above.</span>}
@@ -813,12 +877,16 @@ export default function AiProviders({ targetJobId, targetReady, onChanged }: Pro
             <input
               type="checkbox"
               checked={state.enabled}
-              disabled={!!busy || !state.consentAccepted || !active?.hasKey}
+              disabled={!!busy || !state.consentAccepted || (activeNeedsKey && !active?.hasKey)}
               onChange={(event) => void saveSettings({ enabled: event.target.checked })}
             />
             <span>
-              <strong>Allow cloud analysis</strong>
-              <small>Off by default. Only the windows Bread selects are reviewed by {active?.name ?? "the selected provider"}.</small>
+              <strong>{activeNeedsKey ? "Allow cloud analysis" : "Allow local AI analysis"}</strong>
+              <small>
+                {activeNeedsKey
+                  ? `Off by default. Only the windows Bread selects are reviewed by ${active?.name ?? "the selected provider"}.`
+                  : `Runs on this machine with ${active?.model ?? "the local model"}; nothing is uploaded.`}
+              </small>
             </span>
           </label>
 
@@ -852,10 +920,16 @@ export default function AiProviders({ targetJobId, targetReady, onChanged }: Pro
               </button>
             </div>
           )}
-          {state.consentAccepted && (
+          {state.consentAccepted && activeNeedsKey && (
             <p className="ai-hint">
               Privacy notice accepted for {active?.name ?? "the selected provider"}. Switching providers requires accepting
               theirs; turning this off clears it.
+            </p>
+          )}
+          {!activeNeedsKey && active && (
+            <p className="ai-hint">
+              Local provider: no consent step is needed because no evidence leaves this device. Bread talks only to{" "}
+              {active.baseUrl}.
             </p>
           )}
 
@@ -884,6 +958,111 @@ export default function AiProviders({ targetJobId, targetReady, onChanged }: Pro
               <small>Sampling frequency; bounded by the provider's documented image limit.</small>
             </div>
           )}
+
+          <div className="ai-field">
+            <label htmlFor="ai-clips">Maximum clips · {state.maxClips}</label>
+            <input
+              id="ai-clips"
+              type="range" min={1} max={12} step={1}
+              value={state.maxClips}
+              disabled={!!busy}
+              onChange={(event) => void saveSettings({ maxClips: Number(event.target.value) })}
+            />
+            <small>Cap on new AI candidates. The strongest windows are reviewed first, so the cap is deterministic.</small>
+          </div>
+
+          <div className="ai-field">
+            <label htmlFor="ai-length">Clip length · {state.clipSeconds}s</label>
+            <input
+              id="ai-length"
+              type="range" min={4} max={45} step={1}
+              value={state.clipSeconds}
+              disabled={!!busy}
+              onChange={(event) => void saveSettings({ clipSeconds: Number(event.target.value) })}
+            />
+            <small>A longer clip from the model is rejected, not silently trimmed.</small>
+          </div>
+
+          <div className="ai-field">
+            <label htmlFor="ai-sensitivity">Detection sensitivity</label>
+            <select
+              id="ai-sensitivity"
+              value={state.sensitivity}
+              disabled={!!busy}
+              onChange={(event) => void saveSettings({ sensitivity: Number(event.target.value) })}
+            >
+              <option value={0}>Strict — only clear outcome changes</option>
+              <option value={1}>Balanced</option>
+              <option value={2}>Eager — include smaller deliberate moments</option>
+            </select>
+          </div>
+
+          <div className="ai-field">
+            <label htmlFor="ai-category">Game or genre (optional)</label>
+            <input
+              id="ai-category"
+              value={state.gameCategory}
+              maxLength={80}
+              placeholder="e.g. Rocket League"
+              disabled={!!busy}
+              onBlur={(event) => {
+                const value = event.target.value.trim();
+                if (value !== state.gameCategory) void saveSettings({ gameCategory: value });
+              }}
+              onChange={(event) => {
+                const value = event.target.value;
+                setState((current) => (current ? { ...current, gameCategory: value } : current));
+              }}
+            />
+            <small>Context for the model; it never overrides validation.</small>
+          </div>
+
+          <div className="ai-field">
+            <label>Event types · click to allow, block, or leave open</label>
+            <div className="cap-toggles">
+              {state.eventTypes.map((event) => {
+                const included = state.includeEvents.includes(event.id);
+                const excluded = state.excludeEvents.includes(event.id);
+                return (
+                  <button
+                    key={event.id}
+                    type="button"
+                    disabled={!!busy}
+                    className={`text-button ${included ? "is-on" : excluded ? "is-off" : ""}`}
+                    title={
+                      included
+                        ? "Only these types are wanted"
+                        : excluded
+                          ? "Never returned"
+                          : "No filter"
+                    }
+                    onClick={() => cycleEvent(event.id)}
+                  >
+                    {included ? "+" : excluded ? "−" : "·"} {event.label}
+                  </button>
+                );
+              })}
+            </div>
+            <small>
+              A type marked “−” is recorded as evidence but can never promote a candidate.
+            </small>
+          </div>
+
+          <div className="ai-field">
+            <label htmlFor="ai-instructions">Custom instructions (optional)</label>
+            <textarea
+              id="ai-instructions"
+              defaultValue={state.customInstructions}
+              maxLength={400}
+              rows={2}
+              disabled={!!busy}
+              placeholder="e.g. Ignore deaths unless they end a round"
+              onBlur={(event) => {
+                const value = event.target.value.trim();
+                if (value !== state.customInstructions) void saveSettings({ customInstructions: value });
+              }}
+            />
+          </div>
         </div>
 
         <div className="ai-block">

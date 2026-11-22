@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import Studio from "./Studio";
 import AiProviders from "./AiProviders";
+import UrlImport from "./UrlImport";
 import breadMark from "./assets/bread-mark.png";
 import type {
   Candidate,
@@ -280,6 +281,15 @@ export default function App() {
     }
   }
 
+  function handleUrlImported(imported: MediaInfo) {
+    setMedia(imported);
+    setAnalysis(idleAnalysis);
+    setSelectedHistoryId(null);
+    setStudio(null);
+    setError(null);
+    void refreshHistory();
+  }
+
   async function startAnalysis() {
     if (!media || busy) return;
     setError(null);
@@ -405,6 +415,8 @@ export default function App() {
         {media && !media.audioTracks && <p className="inline-note">This recording has no audio. Bread can still look for visual changes.</p>}
         {error && <p className="error-message" role="alert">{error}</p>}
       </section>
+
+      <UrlImport disabled={busy || active || studioExporting} onImported={handleUrlImported} />
 
       <section className="analysis-panel" aria-labelledby="analysis-title">
         <div className="section-heading analysis-heading">

@@ -10,6 +10,7 @@ const CLIP_EXPORT_SCHEMA: &str = include_str!("../migrations/002_clip_exports.sq
 const SHORTFORM_EXPORT_SCHEMA: &str = include_str!("../migrations/003_shortform_exports.sql");
 const AI_ANALYSIS_SCHEMA: &str = include_str!("../migrations/004_ai_analysis.sql");
 const AI_PROVIDERS_SCHEMA: &str = include_str!("../migrations/005_ai_providers.sql");
+const URL_IMPORT_SCHEMA: &str = include_str!("../migrations/006_url_import_publications.sql");
 
 pub(crate) struct Database {
     connection: Connection,
@@ -62,6 +63,52 @@ pub struct HistoryCandidate {
     pub ai_provider: Option<String>,
     pub ai_model: Option<String>,
     pub ai_is_highlight: Option<bool>,
+    pub boundary_source: Option<String>,
+}
+
+/// Where a registered source recording came from, when it was imported by URL.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadRecord {
+    pub source_id: i64,
+    pub canonical_url: String,
+    pub webpage_url: Option<String>,
+    pub title: Option<String>,
+    pub uploader: Option<String>,
+    pub extractor: Option<String>,
+    pub format_id: Option<String>,
+    pub height: Option<u64>,
+    pub downloaded_at: String,
+}
+
+/// What Bread asked Postiz to publish, and what Postiz last reported.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Publication {
+    pub id: String,
+    pub export_id: String,
+    pub provider: String,
+    pub channel_id: String,
+    pub channel_name: Option<String>,
+    pub mode: String,
+    pub scheduled_for: Option<String>,
+    pub post_id: Option<String>,
+    pub group_id: Option<String>,
+    pub status: String,
+    pub release_url: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub struct NewPublication<'a> {
+    pub id: &'a str,
+    pub export_id: &'a str,
+    pub provider: &'a str,
+    pub channel_id: &'a str,
+    pub channel_name: Option<&'a str>,
+    pub mode: &'a str,
+    pub scheduled_for: Option<&'a str>,
 }
 
 #[derive(Clone, Serialize)]
@@ -147,7 +194,11 @@ impl Database {
             connection.execute_batch(AI_PROVIDERS_SCHEMA).map_err(db_error)?;
             version = 5;
         }
-        if version > 5 {
+        if version == 5 {
+            connection.execute_batch(URL_IMPORT_SCHEMA).map_err(db_error)?;
+            version = 6;
+        }
+        if version > 6 {
             return Err(format!("Database version {version} is newer than this Bread build."));
         }
         connection.execute(
@@ -229,7 +280,7 @@ impl Database {
                 let signals = candidate.get("signals").cloned().unwrap_or(Value::Array(Vec::new()));
                 let evidence = candidate.get("evidence").cloned().unwrap_or(Value::Array(Vec::new()));
                 self.connection.execute(
-                    "INSERT OR REPLACE INTO candidates(job_id,start_ms,peak_ms,end_ms,score,signals_json,evidence_json,explanation,title,title_source,clip_path) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    "INSERT OR REPLACE INTO candidates(job_id,start_ms,peak_ms,end_ms,score,signals_json,evidence_json,explanation,title,title_source,clip_path,origin,boundary_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                     params![id,
                         candidate.get("start_ms").and_then(Value::as_i64).unwrap_or(0),
                         candidate.get("peak_ms").and_then(Value::as_i64).unwrap_or(0),
@@ -239,7 +290,9 @@ impl Database {
                         candidate.get("explanation").and_then(Value::as_str).unwrap_or("Detected event"),
                         candidate.get("title").and_then(Value::as_str).unwrap_or("Highlight"),
                         candidate.get("title_source").and_then(Value::as_str).unwrap_or("evidence_fallback"),
-                        candidate.get("clip_path").and_then(Value::as_str)],
+                        candidate.get("clip_path").and_then(Value::as_str),
+                        candidate.get("origin").and_then(Value::as_str).unwrap_or("local"),
+                        candidate.get("boundary_source").and_then(Value::as_str)],
                 ).map_err(db_error)?;
             }
             "stage" | "progress" => {
@@ -306,7 +359,7 @@ impl Database {
         let mut statement = self.connection.prepare(
             "SELECT id,start_ms,peak_ms,end_ms,score,signals_json,explanation,title,title_source,clip_path,\
              origin,ai_title,ai_event_type,ai_reason,ai_score,ai_peak_ms,ai_focus_x,ai_focus_y,combined_score,\
-             ai_provider,ai_model,ai_is_highlight \
+             ai_provider,ai_model,ai_is_highlight,boundary_source \
              FROM candidates WHERE job_id=?1 ORDER BY start_ms",
         ).map_err(db_error)?;
         let rows = statement.query_map([job_id], |row| {
@@ -332,9 +385,92 @@ impl Database {
                 ai_provider: row.get(19)?,
                 ai_model: row.get(20)?,
                 ai_is_highlight: row.get::<_, Option<i64>>(21)?.map(|value| value != 0),
+                boundary_source: row.get(22)?,
             })
         }).map_err(db_error)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+    }
+
+    /// Remember where a downloaded recording came from. The canonical URL is
+    /// unique, so a second import of the same link is visible, never silently
+    /// duplicated.
+    pub(crate) fn record_download(&mut self, source_id: i64, info: &Value) -> Result<(), String> {
+        self.connection.execute(
+            "INSERT INTO source_downloads(source_id,canonical_url,webpage_url,title,uploader,extractor,format_id,height) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8) \
+             ON CONFLICT(source_id) DO UPDATE SET canonical_url=excluded.canonical_url,\
+             webpage_url=excluded.webpage_url,title=excluded.title,uploader=excluded.uploader,\
+             extractor=excluded.extractor,format_id=excluded.format_id,height=excluded.height",
+            params![source_id,
+                info.get("url").and_then(Value::as_str).unwrap_or_default(),
+                info.get("webpage_url").and_then(Value::as_str),
+                info.get("title").and_then(Value::as_str),
+                info.get("uploader").and_then(Value::as_str),
+                info.get("extractor").and_then(Value::as_str),
+                info.get("format_id").and_then(Value::as_str),
+                info.get("height").and_then(Value::as_u64).map(|value| value as i64)],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn download_by_url(&self, canonical_url: &str) -> Result<Option<DownloadRecord>, String> {
+        self.connection.query_row(
+            "SELECT source_id,canonical_url,webpage_url,title,uploader,extractor,format_id,height,downloaded_at \
+             FROM source_downloads WHERE canonical_url=?1",
+            [canonical_url], download_from_row,
+        ).optional().map_err(db_error)
+    }
+
+    pub(crate) fn create_publication(&mut self, new: &NewPublication<'_>) -> Result<(), String> {
+        self.connection.execute(
+            "INSERT INTO publications(id,export_id,provider,channel_id,channel_name,mode,scheduled_for,status) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,'uploading')",
+            params![new.id, new.export_id, new.provider, new.channel_id, new.channel_name,
+                    new.mode, new.scheduled_for],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn update_publication(&mut self, id: &str, status: &str, post_id: Option<&str>,
+                                     group_id: Option<&str>, release_url: Option<&str>,
+                                     error_message: Option<&str>) -> Result<(), String> {
+        self.connection.execute(
+            "UPDATE publications SET status=?2, post_id=COALESCE(?3,post_id),\
+             group_id=COALESCE(?4,group_id), release_url=COALESCE(?5,release_url),\
+             error_message=?6, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+            params![id, status, post_id, group_id, release_url, error_message],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn publication(&self, id: &str) -> Result<Option<Publication>, String> {
+        self.connection.query_row(
+            "SELECT id,export_id,provider,channel_id,channel_name,mode,scheduled_for,post_id,\
+             group_id,status,release_url,error_message,created_at,updated_at \
+             FROM publications WHERE id=?1",
+            [id], publication_from_row,
+        ).optional().map_err(db_error)
+    }
+
+    pub(crate) fn publications(&self, export_id: Option<&str>) -> Result<Vec<Publication>, String> {
+        let mut statement = self.connection.prepare(
+            "SELECT id,export_id,provider,channel_id,channel_name,mode,scheduled_for,post_id,\
+             group_id,status,release_url,error_message,created_at,updated_at \
+             FROM publications WHERE (?1 IS NULL OR export_id=?1) ORDER BY created_at DESC LIMIT 100",
+        ).map_err(db_error)?;
+        let rows = statement.query_map([export_id], publication_from_row).map_err(db_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+    }
+
+    /// A UTC window for the Postiz post list, computed by SQLite so the host
+    /// needs no date library.
+    pub(crate) fn iso_window(&self, past_days: i64, future_days: i64) -> Result<(String, String), String> {
+        self.connection.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now',?1), strftime('%Y-%m-%dT%H:%M:%fZ','now',?2)",
+            params![format!("-{} days", past_days.clamp(0, 3650)),
+                    format!("+{} days", future_days.clamp(0, 3650))],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(db_error)
     }
 
     pub(crate) fn setting(&self, key: &str) -> Result<Option<String>, String> {
@@ -418,6 +554,14 @@ impl Database {
         let peak_offset = item.get("peakOffsetSeconds").and_then(Value::as_f64)
             .or_else(|| ai_peak.map(|peak| (peak - window_start) as f64 / 1000.0));
         let candidate_id = item.get("candidateId").and_then(Value::as_i64);
+        // The model proposes a clip; Bread bounds it to the reviewed window and
+        // the recording before it can become a candidate.
+        let clip_start = item.get("clipStartMs").and_then(Value::as_i64)
+            .map(|value| value.clamp(window_start, window_end));
+        let clip_end = item.get("clipEndMs").and_then(Value::as_i64)
+            .map(|value| value.clamp(window_start, window_end));
+        let clip_allowed = item.get("clipAllowed").and_then(Value::as_bool).unwrap_or(true);
+        let local = item.get("local").and_then(Value::as_bool).unwrap_or(false);
 
         // Prefer the candidate the host named; otherwise match the model's peak
         // to a known candidate so an existing highlight is annotated, not doubled.
@@ -447,34 +591,66 @@ impl Database {
                         focus_x, focus_y, combined, provider, model,
                         if is_highlight { 1 } else { 0 }],
             ).map_err(db_error)?;
-        } else if is_highlight {
+        } else if is_highlight && clip_allowed {
             if let Some(peak) = ai_peak {
-                let start = window_start.min(peak);
-                let end = window_end.max(peak);
-                let signals = serde_json::json!(["ai_semantic"]).to_string();
-                let evidence = serde_json::json!([]).to_string();
-                let title = ai_title.filter(|value| !value.trim().is_empty()).unwrap_or("AI highlight");
+                let start = clip_start.unwrap_or(window_start).min(peak).max(0);
+                let end = clip_end.unwrap_or(window_end).max(peak);
+                let source = if local { "ai_local" } else { "ai_cloud" };
                 let explanation = if reason.trim().is_empty() {
-                    format!("Cloud AI found a {event_type} moment")
+                    format!("{provider} found a {event_type} moment")
                 } else {
-                    format!("Cloud AI: {reason}")
+                    format!("{provider}: {reason}")
                 };
-                self.connection.execute(
-                    "INSERT INTO candidates(job_id,start_ms,peak_ms,end_ms,score,signals_json,\
-                     evidence_json,explanation,title,title_source,clip_path,origin,ai_title,\
-                     ai_event_type,ai_reason,ai_score,ai_peak_ms,ai_focus_x,ai_focus_y,combined_score,\
-                     ai_provider,ai_model,ai_is_highlight)\
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'ai_cloud',NULL,'ai',?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,1)\
-                     ON CONFLICT(job_id,peak_ms) DO UPDATE SET ai_title=excluded.ai_title,\
-                     ai_event_type=excluded.ai_event_type, ai_reason=excluded.ai_reason,\
-                     ai_score=excluded.ai_score, ai_peak_ms=excluded.ai_peak_ms,\
-                     ai_focus_x=excluded.ai_focus_x, ai_focus_y=excluded.ai_focus_y,\
-                     combined_score=excluded.combined_score, ai_provider=excluded.ai_provider,\
-                     ai_model=excluded.ai_model, ai_is_highlight=1",
-                    params![job_id, start, peak, end, combined, signals, evidence, explanation,
-                            title, event_type, reason, interest, ai_peak, focus_x, focus_y, combined,
-                            provider, model],
-                ).map_err(db_error)?;
+                // Deterministic de-duplication: a new AI clip that substantially
+                // overlaps one already stored updates that row instead of adding
+                // a second copy. Retrying a job therefore cannot duplicate it.
+                let existing: Option<(i64, i64)> = self.connection.query_row(
+                    "SELECT id, COALESCE(combined_score,0) FROM candidates \
+                     WHERE job_id=?1 AND start_ms<?3 AND end_ms>?2 \
+                     ORDER BY ABS(peak_ms-?4), id LIMIT 1",
+                    params![job_id, start, end, peak],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional().map_err(db_error)?;
+                match existing {
+                    Some((id, previous_score)) => {
+                        if combined >= previous_score {
+                            self.connection.execute(
+                                "UPDATE candidates SET start_ms=?2, peak_ms=?3, end_ms=?4,\
+                                 score=MAX(score,?5), explanation=?6, title=?7, title_source=?8,\
+                                 origin='ai', ai_title=?7, ai_event_type=?9, ai_reason=?10,\
+                                 ai_score=?11, ai_peak_ms=?3, ai_focus_x=?12, ai_focus_y=?13,\
+                                 combined_score=?5, ai_provider=?14, ai_model=?15,\
+                                 ai_is_highlight=1 WHERE id=?1",
+                                params![id, start, peak, end, combined, explanation,
+                                        ai_title.unwrap_or("AI highlight"), source, event_type,
+                                        reason, interest, focus_x, focus_y, provider, model],
+                            ).map_err(db_error)?;
+                        }
+                    }
+                    None => {
+                        let signals = serde_json::json!(["ai_semantic"]).to_string();
+                        let evidence = serde_json::json!([]).to_string();
+                        let title = ai_title
+                            .filter(|value| !value.trim().is_empty())
+                            .unwrap_or("AI highlight");
+                        self.connection.execute(
+                            "INSERT INTO candidates(job_id,start_ms,peak_ms,end_ms,score,signals_json,\
+                             evidence_json,explanation,title,title_source,clip_path,origin,ai_title,\
+                             ai_event_type,ai_reason,ai_score,ai_peak_ms,ai_focus_x,ai_focus_y,combined_score,\
+                             ai_provider,ai_model,ai_is_highlight)\
+                             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL,'ai',?9,?11,?12,?13,?14,?15,?16,?17,?18,?19,1)\
+                             ON CONFLICT(job_id,peak_ms) DO UPDATE SET ai_title=excluded.ai_title,\
+                             ai_event_type=excluded.ai_event_type, ai_reason=excluded.ai_reason,\
+                             ai_score=excluded.ai_score, ai_peak_ms=excluded.ai_peak_ms,\
+                             ai_focus_x=excluded.ai_focus_x, ai_focus_y=excluded.ai_focus_y,\
+                             combined_score=excluded.combined_score, ai_provider=excluded.ai_provider,\
+                             ai_model=excluded.ai_model, ai_is_highlight=1",
+                            params![job_id, start, peak, end, combined, signals, evidence,
+                                    explanation, title, source, event_type, reason, interest,
+                                    ai_peak, focus_x, focus_y, combined, provider, model],
+                        ).map_err(db_error)?;
+                    }
+                }
             }
         }
 
@@ -721,6 +897,39 @@ fn export_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExportRecord> {
         error_message: row.get(19)?,
         created_at: row.get(20)?,
         updated_at: row.get(21)?,
+    })
+}
+
+fn download_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
+    Ok(DownloadRecord {
+        source_id: row.get(0)?,
+        canonical_url: row.get(1)?,
+        webpage_url: row.get(2)?,
+        title: row.get(3)?,
+        uploader: row.get(4)?,
+        extractor: row.get(5)?,
+        format_id: row.get(6)?,
+        height: row.get::<_, Option<i64>>(7)?.map(|value| value.max(0) as u64),
+        downloaded_at: row.get(8)?,
+    })
+}
+
+fn publication_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Publication> {
+    Ok(Publication {
+        id: row.get(0)?,
+        export_id: row.get(1)?,
+        provider: row.get(2)?,
+        channel_id: row.get(3)?,
+        channel_name: row.get(4)?,
+        mode: row.get(5)?,
+        scheduled_for: row.get(6)?,
+        post_id: row.get(7)?,
+        group_id: row.get(8)?,
+        status: row.get(9)?,
+        release_url: row.get(10)?,
+        error_message: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
     })
 }
 

@@ -22,6 +22,16 @@
     "minimum_histogram_change": 0.10,
     "minimum_visual_magnitude": 0.45
   },
+  "boundaries": {
+    "snap_to_transcript": true,
+    "max_shift_ms": 2500
+  },
+  "narrative": {
+    "enabled": false,
+    "minimum_speech_ratio": 0.5,
+    "min_segment_seconds": 20,
+    "max_segment_seconds": 60
+  },
   "ranking": {
     "pre_context_ms": 15000,
     "post_context_ms": 10000,

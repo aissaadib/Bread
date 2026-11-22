@@ -108,7 +108,8 @@ def render(evidence: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def prompt(evidence: dict[str, Any]) -> str:
+def prompt(evidence: dict[str, Any],
+           settings: dict[str, Any] | None = None) -> str:
     """Text-assisted analysis prompt: judge evidence, never claim to see frames."""
     return (
         "You are reviewing evidence about one short segment of a gaming recording. "
@@ -125,5 +126,9 @@ def prompt(evidence: dict[str, Any]) -> str:
         "- Set mostly_menu to true only when the transcript/evidence suggests menus, "
         "lobbies or loading screens.\n"
         "- reason is one short sentence grounded in the evidence above.\n"
-        "- Output only JSON matching the provided schema."
+        "\nReply with exactly one JSON object using these exact keys, and no other "
+        "text. Numbers below are examples:\n"
+        f"{ai.RESPONSE_TEMPLATE}\n"
+        "\nPreferences for this recording:\n"
+        f"{ai.preferences_block(settings)}"
     )

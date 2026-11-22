@@ -3,6 +3,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { computeLayout } from "./framing";
+import PostizPanel from "./PostizPanel";
 import type {
   CaptionData,
   ExportEvent,
@@ -980,6 +981,7 @@ export default function Studio({
                       <>
                         <button className="text-button" type="button" onClick={() => void openExportFile(record.id)}>Open</button>
                         <button className="text-button" type="button" onClick={() => void revealExportFile(record.id)}>Show folder</button>
+                        {record.outputPath && <PostizPanel exportId={record.id} />}
                       </>
                     )}
                     {(record.status === "failed" || record.status === "cancelled") && !activeBatchId && (

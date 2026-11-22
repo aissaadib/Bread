@@ -42,6 +42,7 @@ pub const MODE_TEXT_ASSISTED: &str = "text_assisted";
 
 const GEMINI_BASE: &str = "https://generativelanguage.googleapis.com";
 const GROQ_BASE: &str = "https://api.groq.com/openai/v1";
+const OLLAMA_BASE: &str = "http://127.0.0.1:11434/v1";
 const GEMINI_MODELS: [&str; 4] = [
     "gemini-3.8-flash",
     "gemini-3.7-flash",
@@ -179,6 +180,14 @@ pub struct AiState {
     pub enabled: bool,
     pub max_windows: u32,
     pub frames_per_window: u32,
+    pub max_clips: u32,
+    pub clip_seconds: u32,
+    pub sensitivity: u32,
+    pub game_category: String,
+    pub include_events: Vec<String>,
+    pub exclude_events: Vec<String>,
+    pub custom_instructions: String,
+    pub event_types: Value,
     pub consent_accepted: bool,
     pub consent_provider: Option<String>,
     pub privacy_note: String,
@@ -198,6 +207,20 @@ pub struct SaveAiSettings {
     pub max_windows: u32,
     pub frames_per_window: u32,
     pub consent_accepted: bool,
+    #[serde(default)]
+    pub max_clips: Option<u32>,
+    #[serde(default)]
+    pub clip_seconds: Option<u32>,
+    #[serde(default)]
+    pub sensitivity: Option<u32>,
+    #[serde(default)]
+    pub game_category: Option<String>,
+    #[serde(default)]
+    pub include_events: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclude_events: Option<Vec<String>>,
+    #[serde(default)]
+    pub custom_instructions: Option<String>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -220,8 +243,45 @@ struct AiConfig {
     enabled: bool,
     max_windows: u32,
     frames_per_window: u32,
+    max_clips: u32,
+    clip_seconds: u32,
+    sensitivity: u32,
+    game_category: String,
+    include_events: Vec<String>,
+    exclude_events: Vec<String>,
+    custom_instructions: String,
     consent: bool,
     consent_provider: Option<String>,
+}
+
+/// Event tokens the detector can return, shared with the prompt and the UI.
+pub const EVENT_TYPES: [(&str, &str); 12] = [
+    ("goal", "Goal"),
+    ("point", "Point scored"),
+    ("round_win", "Round win"),
+    ("clutch", "Clutch play"),
+    ("skilled_play", "Skilled play"),
+    ("unexpected_death", "Unexpected death"),
+    ("funny_moment", "Funny moment"),
+    ("reaction", "Reaction"),
+    ("chase", "Chase"),
+    ("fail", "Failed attempt"),
+    ("other", "Highlight"),
+    ("none", "No highlight"),
+];
+
+fn clean_events(values: Vec<String>) -> Vec<String> {
+    let mut cleaned: Vec<String> = Vec::new();
+    for value in values {
+        let token = value.trim().to_ascii_lowercase();
+        if token != "none"
+            && EVENT_TYPES.iter().any(|(name, _)| *name == token)
+            && !cleaned.contains(&token)
+        {
+            cleaned.push(token);
+        }
+    }
+    cleaned
 }
 
 impl AiConfig {
@@ -266,6 +326,41 @@ impl AiConfig {
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or(3)
                 .clamp(1, 8),
+            max_clips: database
+                .setting("ai.maxClips")?
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(5)
+                .clamp(1, 20),
+            clip_seconds: database
+                .setting("ai.clipSeconds")?
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(20)
+                .clamp(3, 60),
+            sensitivity: database
+                .setting("ai.sensitivity")?
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(1)
+                .min(2),
+            game_category: database.setting("ai.gameCategory")?.unwrap_or_default(),
+            include_events: clean_events(
+                database
+                    .setting("ai.includeEvents")?
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            exclude_events: clean_events(
+                database
+                    .setting("ai.excludeEvents")?
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            custom_instructions: database
+                .setting("ai.customInstructions")?
+                .unwrap_or_default(),
             consent: flag("ai.consent")?,
             consent_provider: database.setting("ai.consentProvider")?,
         })
@@ -293,6 +388,13 @@ impl AiConfig {
         database.set_setting("ai.enabled", if self.enabled { "1" } else { "0" })?;
         database.set_setting("ai.maxWindows", &self.max_windows.to_string())?;
         database.set_setting("ai.framesPerWindow", &self.frames_per_window.to_string())?;
+        database.set_setting("ai.maxClips", &self.max_clips.to_string())?;
+        database.set_setting("ai.clipSeconds", &self.clip_seconds.to_string())?;
+        database.set_setting("ai.sensitivity", &self.sensitivity.to_string())?;
+        database.set_setting("ai.gameCategory", self.game_category.trim())?;
+        database.set_setting("ai.includeEvents", &self.include_events.join(","))?;
+        database.set_setting("ai.excludeEvents", &self.exclude_events.join(","))?;
+        database.set_setting("ai.customInstructions", self.custom_instructions.trim())?;
         database.set_setting("ai.consent", if self.consent { "1" } else { "0" })?;
         database.set_setting(
             "ai.consentProvider",
@@ -336,6 +438,12 @@ fn is_local_url(url: &str) -> bool {
         || lower.starts_with("http://[::1]")
 }
 
+/// A loopback provider (Ollama) is keyless by design. Anything else must have
+/// a key: local convenience never loosens a cloud provider's authentication.
+fn profile_needs_key(profile: &ProviderProfile) -> bool {
+    !is_local_url(&profile.base_url)
+}
+
 fn valid_profile_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -348,6 +456,7 @@ fn default_base(kind: &str) -> &'static str {
     match kind {
         "gemini" => GEMINI_BASE,
         "groq" => GROQ_BASE,
+        "ollama" => OLLAMA_BASE,
         _ => "",
     }
 }
@@ -357,6 +466,9 @@ fn default_capabilities(kind: &str) -> Vec<String> {
         "gemini" => vec![
             CAP_TEXT.into(), CAP_IMAGE.into(), CAP_VIDEO.into(), CAP_STRUCTURED.into(),
         ],
+        // A local vision model is the whole point of this kind, but the server
+        // still has to confirm vision before Bread sends a frame.
+        "ollama" => vec![CAP_TEXT.into(), CAP_IMAGE.into(), CAP_STRUCTURED.into()],
         _ => vec![CAP_TEXT.into(), CAP_STRUCTURED.into()],
     }
 }
@@ -368,9 +480,13 @@ fn sanitize_profile(mut profile: ProviderProfile) -> Result<ProviderProfile, Str
         return Err("Give this provider a name of 1 to 64 characters.".into());
     }
     profile.kind = profile.kind.trim().to_ascii_lowercase();
-    if !matches!(profile.kind.as_str(), "gemini" | "groq" | "custom") {
-        return Err("Choose a supported provider type: Gemini, Groq or Custom OpenAI-compatible.".into());
+    if !matches!(profile.kind.as_str(), "gemini" | "groq" | "ollama" | "custom") {
+        return Err(
+            "Choose a supported provider type: Gemini, Groq, Ollama (local) or Custom OpenAI-compatible."
+                .into(),
+        );
     }
+
     if profile.id.trim().is_empty() {
         profile.id = logic::new_ai_id();
     }
@@ -438,7 +554,7 @@ fn sanitize_profile(mut profile: ProviderProfile) -> Result<ProviderProfile, Str
 }
 
 fn derive_status(profile: &ProviderProfile) -> String {
-    if !profile.has_key {
+    if profile_needs_key(profile) && !profile.has_key {
         return "not_configured".into();
     }
     if ERROR_STATUSES.contains(&profile.status.as_str()) {
@@ -514,6 +630,17 @@ fn mode_label(mode: &str) -> &'static str {
 }
 
 fn privacy_sends(profile: &ProviderProfile, mode: &str) -> Vec<String> {
+    if !profile_needs_key(profile) {
+        return vec![
+            format!(
+                "Sampled frames are read from your recording on this device and sent only to the local server at {}.",
+                profile.base_url
+            ),
+            "Nothing is uploaded to the internet and no account is used.".to_string(),
+            "If the local server stops, Bread reports it as unavailable and never substitutes a cloud provider."
+                .to_string(),
+        ];
+    }
     match mode {
         MODE_NATIVE_VIDEO => vec![
             "One short video segment per reviewed window is uploaded to the provider."
@@ -538,6 +665,15 @@ fn privacy_sends(profile: &ProviderProfile, mode: &str) -> Vec<String> {
 }
 
 fn privacy_note(profile: &ProviderProfile, mode: &str) -> String {
+    if !profile_needs_key(profile) {
+        return format!(
+            "On-device analysis: {} ({}) runs at {} and nothing leaves this machine. This run uses {}. The local server must be running; Bread never switches to a cloud provider on its own.",
+            profile.name,
+            profile.model,
+            profile.base_url,
+            mode_label(mode).to_lowercase()
+        );
+    }
     format!(
         "Cloud analysis sends only the prepared evidence Bread selects to {} ({}) using {}. This run uses {}. Your provider's own terms, retention policy and quota apply; this is not a free service. Bread's local analysis always works without it.",
         profile.name,
@@ -551,6 +687,7 @@ fn documentation_url(kind: &str) -> Option<&'static str> {
     match kind {
         "gemini" => Some("https://ai.google.dev/gemini-api/docs"),
         "groq" => Some("https://console.groq.com/docs/overview"),
+        "ollama" => Some("https://docs.ollama.com/api"),
         _ => None,
     }
 }
@@ -607,6 +744,17 @@ fn catalog() -> Value {
                 "documentation": documentation_url("groq"),
             },
             {
+                "kind": "ollama",
+                "label": "Ollama (local)",
+                "protocols": ["chat_completions"],
+                "baseUrl": OLLAMA_BASE,
+                "capabilities": [CAP_TEXT, CAP_IMAGE, CAP_STRUCTURED],
+                "models": Vec::<Value>::new(),
+                "requiresKey": false,
+                "note": "Runs on this machine: no account, no key, nothing uploaded. Model capabilities are read from the Ollama server, so a text-only model is never treated as vision-capable.",
+                "documentation": "https://docs.ollama.com/api",
+            },
+            {
                 "kind": "custom",
                 "label": "Custom OpenAI-compatible",
                 "protocols": ["chat_completions", "responses"],
@@ -631,7 +779,7 @@ fn ready_reason(config: &AiConfig, active: Option<&ProviderProfile>) -> Option<S
     if profile.kind.is_empty() {
         return Some("Choose an AI provider first.".into());
     }
-    if !profile.has_key {
+    if profile_needs_key(profile) && !profile.has_key {
         return Some(format!("Save an API key for {} first.", profile.name));
     }
     if let Err(error) = resolved_mode(profile) {
@@ -640,7 +788,9 @@ fn ready_reason(config: &AiConfig, active: Option<&ProviderProfile>) -> Option<S
     if !config.enabled {
         return Some("Turn on cloud analysis for this provider.".into());
     }
-    if !(config.consent && config.consent_provider.as_deref() == Some(profile.id.as_str())) {
+    if profile_needs_key(profile)
+        && !(config.consent && config.consent_provider.as_deref() == Some(profile.id.as_str()))
+    {
         return Some("Accept the privacy notice for this provider.".into());
     }
     None
@@ -671,8 +821,9 @@ pub fn snapshot(state: &Arc<AppState>) -> Result<AiState, String> {
         enabled: config.enabled,
         max_windows: config.max_windows,
         frames_per_window: config.frames_per_window,
-        consent_accepted: config.consent
-            && config.consent_provider.as_deref() == config.active_id.as_deref(),
+        consent_accepted: (active.as_ref().is_some_and(|profile| !profile_needs_key(profile)))
+            || (config.consent
+                && config.consent_provider.as_deref() == config.active_id.as_deref()),
         consent_provider: config.consent_provider.clone(),
         privacy_note: active
             .as_ref()
@@ -691,6 +842,18 @@ pub fn snapshot(state: &Arc<AppState>) -> Result<AiState, String> {
             .and_then(|profile| documentation_url(&profile.kind))
             .map(str::to_string),
         catalog: catalog(),
+        max_clips: config.max_clips,
+        clip_seconds: config.clip_seconds,
+        sensitivity: config.sensitivity,
+        game_category: config.game_category.clone(),
+        include_events: config.include_events.clone(),
+        exclude_events: config.exclude_events.clone(),
+        custom_instructions: config.custom_instructions.clone(),
+        event_types: EVENT_TYPES
+            .iter()
+            .filter(|(token, _)| *token != "none")
+            .map(|(token, label)| json!({"id": token, "label": label}))
+            .collect(),
         ready: ready_reason.is_none(),
         ready_reason,
     })
@@ -807,7 +970,11 @@ pub fn clear_key(state: &Arc<AppState>, id: &str) -> Result<AiState, String> {
 
 pub fn save_settings(state: &Arc<AppState>, request: SaveAiSettings) -> Result<AiState, String> {
     with_config(state, move |config| {
-        if request.enabled && !request.consent_accepted {
+        let local = config
+            .active()
+            .map(|profile| !profile_needs_key(profile))
+            .unwrap_or(false);
+        if request.enabled && !request.consent_accepted && !local {
             return Err(
                 "Accept the privacy notice for the selected provider before enabling cloud analysis."
                     .into(),
@@ -819,6 +986,27 @@ pub fn save_settings(state: &Arc<AppState>, request: SaveAiSettings) -> Result<A
         config.enabled = request.enabled;
         config.max_windows = request.max_windows.clamp(1, 12);
         config.frames_per_window = request.frames_per_window.clamp(1, 8);
+        if let Some(value) = request.max_clips {
+            config.max_clips = value.clamp(1, 20);
+        }
+        if let Some(value) = request.clip_seconds {
+            config.clip_seconds = value.clamp(3, 60);
+        }
+        if let Some(value) = request.sensitivity {
+            config.sensitivity = value.min(2);
+        }
+        if let Some(value) = request.game_category {
+            config.game_category = value.trim().chars().take(80).collect();
+        }
+        if let Some(value) = request.include_events {
+            config.include_events = clean_events(value);
+        }
+        if let Some(value) = request.exclude_events {
+            config.exclude_events = clean_events(value);
+        }
+        if let Some(value) = request.custom_instructions {
+            config.custom_instructions = value.trim().chars().take(400).collect();
+        }
         config.consent = request.consent_accepted;
         config.consent_provider = if request.consent_accepted {
             config.active_id.clone()
@@ -928,6 +1116,16 @@ fn run_worker_event(
     })
 }
 
+/// The stored key, or an empty string for a keyless loopback provider.
+fn provider_key(profile: &ProviderProfile) -> Result<String, String> {
+    if !profile_needs_key(profile) {
+        return Ok(credentials::load(&profile.id)?.unwrap_or_default());
+    }
+    credentials::load(&profile.id)?.ok_or_else(|| {
+        format!("Save an API key for {} first.", profile.name)
+    })
+}
+
 fn session_path(state: &Arc<AppState>) -> Result<PathBuf, String> {
     let directory = state.data_dir.join("ai-requests");
     fs::create_dir_all(&directory)
@@ -954,8 +1152,7 @@ pub fn probe(
             .cloned()
             .ok_or_else(|| "That provider profile no longer exists.".to_string())?
     };
-    let key = credentials::load(&profile.id)?
-        .ok_or_else(|| format!("Save an API key for {} before testing it.", profile.name))?;
+    let key = provider_key(&profile)?;
     let path = session_path(state)?;
     fs::write(
         &path,
@@ -1136,8 +1333,7 @@ pub fn discover_models(
             .cloned()
             .ok_or_else(|| "That provider profile no longer exists.".to_string())?
     };
-    let key = credentials::load(&profile.id)?
-        .ok_or_else(|| format!("Save an API key for {} before listing models.", profile.name))?;
+    let key = provider_key(&profile)?;
     let path = session_path(state)?;
     fs::write(
         &path,
@@ -1180,7 +1376,7 @@ pub fn start(app: &AppHandle, state: &Arc<AppState>, job_id: &str) -> Result<(),
         .active()
         .cloned()
         .ok_or_else(|| "Choose an AI provider in AI Providers first.".to_string())?;
-    if !profile.has_key && !credentials::has(&profile.id) {
+    if profile_needs_key(&profile) && !credentials::has(&profile.id) {
         return Err(format!("Save an API key for {} first.", profile.name));
     }
     if !config.enabled {
@@ -1192,8 +1388,7 @@ pub fn start(app: &AppHandle, state: &Arc<AppState>, job_id: &str) -> Result<(),
         );
     }
     let mode = resolved_mode(&profile)?;
-    let key = credentials::load(&profile.id)?
-        .ok_or_else(|| format!("Save an API key for {} first.", profile.name))?;
+    let key = provider_key(&profile)?;
     {
         let running = state.ai.lock().map_err(|_| "AI lock is unavailable.".to_string())?;
         if running.is_some() {
@@ -1233,6 +1428,14 @@ pub fn start(app: &AppHandle, state: &Arc<AppState>, job_id: &str) -> Result<(),
             "max_windows": config.max_windows,
             "frames_per_window": config.frames_per_window,
             "max_retries": 2,
+            "max_clips": config.max_clips,
+            "min_clip_seconds": (config.clip_seconds as f64 / 3.0).max(2.0),
+            "max_clip_seconds": config.clip_seconds as f64,
+            "sensitivity": config.sensitivity,
+            "game_category": config.game_category,
+            "include_events": config.include_events,
+            "exclude_events": config.exclude_events,
+            "custom_instructions": config.custom_instructions,
         },
         "candidates": candidates.iter().map(|candidate| json!({
             "id": candidate.id,

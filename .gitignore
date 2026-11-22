@@ -21,3 +21,6 @@ __pycache__/
 .clipper-data/
 *.sqlite3-wal
 *.sqlite3-shm
+
+# Read-only upstream reference checkouts used for the open-source integration review.
+bread-ressources/

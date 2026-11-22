@@ -4,7 +4,7 @@ import threading
 from typing import Callable
 
 from . import ANALYSIS_VERSION, DEFAULT_CONFIG
-from . import audio, clips, media, ranking, titles, transcription, video
+from . import audio, clips, media, ranking, segmentation, titles, transcription, video
 
 
 def _heartbeat(stop: threading.Event, emit: Callable[..., None], stage: str, progress: int) -> None:
@@ -69,7 +69,8 @@ def analyze(path: str, cancelled: threading.Event, emit: Callable[..., None], co
         heartbeat = threading.Thread(target=_heartbeat, args=(stop, emit, "transcribing", 91), daemon=True)
         heartbeat.start()
         try:
-            transcript, notice = transcription.transcribe(path, lambda message: emit("notice", message=message))
+            transcript, notice = transcription.transcribe_cached(
+                path, lambda message: emit("notice", message=message))
         finally:
             stop.set()
             heartbeat.join(timeout=2)
@@ -85,7 +86,51 @@ def analyze(path: str, cancelled: threading.Event, emit: Callable[..., None], co
     if cancelled.is_set():
         raise InterruptedError("Analysis cancelled.")
     emit("stage", stage="ranking", progress=95)
-    candidates = ranking.rank(observations, speech, transcript, info["duration_seconds"], config)
+    candidates = [dict(candidate, origin="local") for candidate in ranking.rank(
+        observations, speech, transcript, info["duration_seconds"], config)]
+
+    # Transcript boundaries only adjust timing; scores, signals and evidence are
+    # left exactly as the gaming detectors produced them.
+    boundary_settings = config.get("boundaries") or {}
+    if boundary_settings.get("snap_to_transcript", True) and transcript:
+        max_shift = int(boundary_settings.get("max_shift_ms", 2500))
+        candidates = [segmentation.snap_candidate(candidate, transcript, max_shift)
+                      for candidate in candidates]
+
+    # Explicit narrative mode for spoken footage. It is a separate origin with
+    # its own rationale, never mixed into gaming scores, and off by default.
+    narrative_settings = config.get("narrative") or {}
+    duration_seconds = float(info["duration_seconds"] or 0)
+    speech_seconds = float(audio_summary.get("speech_seconds") or 0)
+    speech_ratio = speech_seconds / duration_seconds if duration_seconds > 0 else 0.0
+    if (narrative_settings.get("enabled") and transcript
+            and speech_ratio >= float(narrative_settings.get("minimum_speech_ratio", 0.5))):
+        used = [(candidate["start_ms"], candidate["end_ms"]) for candidate in candidates]
+        for segment in segmentation.narrative_segments(
+                transcript, duration_seconds,
+                float(narrative_settings.get("min_segment_seconds", 20)),
+                float(narrative_settings.get("max_segment_seconds", 60))):
+            if any(segment["start_ms"] < end and segment["end_ms"] > start for start, end in used):
+                continue
+            used.append((segment["start_ms"], segment["end_ms"]))
+            candidates.append({
+                "start_ms": segment["start_ms"],
+                "peak_ms": (segment["start_ms"] + segment["end_ms"]) // 2,
+                "end_ms": segment["end_ms"],
+                "score": min(95, 35 + int(segment["boundary_strength"] * 60)),
+                "signals": ["transcript_segment"],
+                "evidence": [{
+                    "signal": "transcript_segment",
+                    "timestamp_ms": segment["start_ms"],
+                    "magnitude": segment["boundary_strength"],
+                    "metadata": {"sentences": segment["sentence_count"], "text": segment["text"]},
+                }],
+                "explanation": "Narrative topic segment from the transcript (speech mode)",
+                "origin": "narrative",
+                "segment_text": segment["text"],
+            })
+        candidates.sort(key=lambda candidate: candidate["start_ms"])
+
     if output_dir and candidates:
         emit("stage", stage="rendering_clips", progress=96)
     title_fallback_noted = False
