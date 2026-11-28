@@ -1,5 +1,16 @@
-# Install only when enabling local speech signals. No models are fetched by Bread.
-silero-vad>=6.0,<7
+# Speech transcription and ClipsAI topic detection. No model is downloaded by
+# Bread: install a Faster-Whisper model under .models and the sentence
+# embedding model under .models/text-embedding (both are bundled in the installer).
+#
+# Measured on an i7-12700H / 16 GB / RTX 3050 Ti laptop:
+#   faster-whisper base.en on CPU (int8)  ~1.0-1.6x realtime
+#   all-MiniLM-L6-v2 embeddings           ~3 ms per sentence on CPU
 faster-whisper>=1.1,<2
-# av 19.x currently fails inside Faster-Whisper with metadata_errors on this setup.
+ctranslate2>=4.5,<5
+# Faster-Whisper's PyAV build; av 19 fails with metadata_errors on this setup.
 av==16.1.0
+sentence-transformers>=3.3,<4
+torch>=2.2
+numpy>=1.26
+# ClipsAI's Transcription splits sentences with NLTK's punkt tokenizer.
+nltk==3.9.1

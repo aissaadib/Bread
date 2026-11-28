@@ -1,0 +1,21 @@
+# Optional computer-vision stack for smart reframing (face detection).
+#
+# Bread's analysis, captioning and export workers do not need this file; it is
+# installed into the same interpreter Bread uses to enable face detection:
+#
+#   .venv/Scripts/python.exe -m pip install -r worker/requirements-vision.txt
+#
+# Every version is pinned so the install is reproducible on another Windows
+# machine. These pins were resolved against the environment already used by
+# Bread (Python 3.12, numpy 2.5.5, protobuf 7.36.2, torch 2.15.0+cpu,
+# faster-whisper 1.2.1): no existing dependency is upgraded or downgraded.
+#
+# mediapipe 1.2.3 is the current Tasks-API-only release. The legacy
+# ``mp.solutions`` graph API was dropped from the pip package in 0.10.30 and is
+# intentionally not used, which also avoids the JAX/matplotlib graph runtime and
+# the numpy<2 pin that 0.10.x drags in.
+mediapipe==1.2.3
+# The single OpenCV distribution. mediapipe declares opencv-contrib-python as a
+# dependency, so pinning the same distribution avoids the classic conflict of
+# two packages both owning ``cv2`` (opencv-python + opencv-contrib-python).
+opencv-contrib-python==4.14.0.94
