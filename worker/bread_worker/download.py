@@ -15,7 +15,7 @@ import re
 import shutil
 import threading
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 from urllib.parse import urlsplit, urlunsplit
 
 from . import media
@@ -23,6 +23,10 @@ from .protocol import log
 
 MAX_URL_LENGTH = 2048
 MAX_TITLE_LENGTH = 80
+# yt-dlp solves YouTube's player challenges with a JavaScript runtime. Without
+# one it falls back to a client whose media URLs YouTube rejects with a 403, so
+# every runtime that happens to be installed is offered, highest priority first.
+JS_RUNTIMES = ("deno", "node", "quickjs", "bun")
 # Only these containers are offered to the user; anything else is merged or
 # remuxed by FFmpeg into MP4 before Bread registers the source.
 ALLOWED_EXTENSIONS = ("mp4", "webm", "mkv")
@@ -104,7 +108,10 @@ def normalize_url(raw: str) -> str:
         raise DownloadError("invalid_url", "That link has an invalid website address.") from exc
     if not _HOSTNAME.fullmatch(host):
         raise DownloadError("invalid_url", "That link has an invalid website address.")
-    netloc = host if port in (None, 80, 443) else f"{host}:{port}"
+    # Only the scheme's own default port is redundant; dropping any other
+    # explicit port would change the address the user gave.
+    default_port = 80 if scheme == "http" else 443
+    netloc = host if port in (None, default_port) else f"{host}:{port}"
     path = parts.path or "/"
     return urlunsplit((scheme, netloc, path, parts.query, ""))
 
@@ -171,6 +178,25 @@ def summarize_formats(info: dict) -> list[dict]:
     return sorted(seen.values(), key=lambda item: item["height"], reverse=True)
 
 
+def available_js_runtimes() -> dict[str, dict]:
+    """JavaScript runtimes yt-dlp can use here, in its priority order."""
+    return {name: {} for name in JS_RUNTIMES if shutil.which(name)}
+
+
+def is_youtube(url: str) -> bool:
+    """True for YouTube hosts, where a 403 usually means a stale signed URL."""
+    host = (urlsplit(url).hostname or "").lower()
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com") \
+        or host.endswith(".youtube-nocookie.com")
+
+
+def is_forbidden(exc: Exception) -> bool:
+    """True when yt-dlp reports the media server refusing the transfer."""
+    lowered = str(exc).lower()
+    return any(marker in lowered for marker in
+               ("http error 403", "forbidden", "unable to download video data"))
+
+
 def probe_metadata(url: str) -> dict:
     """Extract metadata only. No media is downloaded."""
     canonical = normalize_url(url)
@@ -182,6 +208,7 @@ def probe_metadata(url: str) -> dict:
         "skip_download": True,
         "socket_timeout": 20,
         "nocheckcertificate": False,
+        "js_runtimes": available_js_runtimes(),
     }
     try:
         with ytdlp.YoutubeDL(options) as downloader:
@@ -232,18 +259,21 @@ def classify_error(exc: Exception) -> DownloadError:
     lowered = text.lower()
     if name == "UnsupportedError" or "unsupported url" in lowered:
         return DownloadError("unsupported_url", "This website is not supported by the extractor.")
-    if name in ("ExtractorError",):
-        if any(marker in lowered for marker in ("private video", "sign in", "login", "members-only",
-                                               "age-restricted", "confirm your age", "authentication")):
-            return DownloadError("authentication_required",
-                                 "This video requires signing in. Bread does not use cookies or accounts.")
-        if any(marker in lowered for marker in ("not available", "removed", "deleted", "no longer available",
-                                               "unavailable", "does not exist")):
-            return DownloadError("unavailable", "This video is not available.")
-        if any(marker in lowered for marker in ("http error 403", "forbidden")):
-            return DownloadError("unavailable", "The website refused the request (403).")
-        if "http error 404" in lowered:
-            return DownloadError("unavailable", "This video was not found (404).")
+    # yt-dlp reports these states inside several exception classes (ExtractorError,
+    # DownloadError, generic wrapper errors), so they are matched on the message
+    # instead of the class name. A 404 on a plain webpage is still "unavailable"
+    # rather than a generic download failure.
+    if any(marker in lowered for marker in ("private video", "sign in", "login", "members-only",
+                                           "age-restricted", "confirm your age", "authentication")):
+        return DownloadError("authentication_required",
+                             "This video requires signing in. Bread does not use cookies or accounts.")
+    if any(marker in lowered for marker in ("http error 403", "forbidden")):
+        return DownloadError("unavailable", "The website refused the request (403).")
+    if "http error 404" in lowered or "not found" in lowered:
+        return DownloadError("unavailable", "This video was not found (404).")
+    if any(marker in lowered for marker in ("not available", "removed", "deleted", "no longer available",
+                                           "unavailable", "does not exist")):
+        return DownloadError("unavailable", "This video is not available.")
     if any(marker in lowered for marker in ("timed out", "timeout", "temporary failure", "connection reset",
                                             "connection aborted", "network is unreachable", "getaddrinfo",
                                             "ssl", "http error 5")):
@@ -290,8 +320,6 @@ def download(url: str, job_id: str, staging_root: str, height: int | None,
     folder = _job_folder(staging_root, job_id)
     folder.mkdir(parents=True, exist_ok=True)
     output_template = str(folder / "source.%(ext)s")
-    state: dict[str, Any] = {"last_emit": 0.0}
-
     def progress_hook(data: dict) -> None:
         if cancelled.is_set():
             raise DownloadCancelled()
@@ -326,12 +354,27 @@ def download(url: str, job_id: str, staging_root: str, height: int | None,
         "retries": 3,
         "fragment_retries": 3,
         "noprogress": True,
+        "js_runtimes": available_js_runtimes(),
     }
-    emit("stage", stage="starting", progress=0)
+    # YouTube signs each media URL for a short window; a 403 means that window
+    # closed or the session was rejected, so it is worth one fresh extraction.
+    attempts = 2 if is_youtube(canonical) else 1
     info: dict = {}
     try:
-        with ytdlp.YoutubeDL(options) as downloader:
-            info = downloader.extract_info(canonical, download=True) or {}
+        for attempt in range(attempts):
+            try:
+                with ytdlp.YoutubeDL(options) as downloader:
+                    info = downloader.extract_info(canonical, download=True) or {}
+                break
+            except DownloadCancelled:
+                raise
+            except Exception as exc:
+                if attempt + 1 >= attempts or not is_forbidden(exc):
+                    raise
+                for leftover in folder.iterdir() if folder.is_dir() else []:
+                    if leftover.is_file():
+                        leftover.unlink(missing_ok=True)
+                emit("stage", stage="starting", progress=0)
         if cancelled.is_set():
             raise DownloadCancelled()
         emit("stage", stage="validating", progress=95)

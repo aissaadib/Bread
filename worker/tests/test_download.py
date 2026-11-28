@@ -62,6 +62,33 @@ def fake_module(info=None, on_download=None, error=None):
     return types.SimpleNamespace(YoutubeDL=FakeYDL)
 
 
+def scripted_module(failures=0):
+    """A module whose first `failures` downloads raise a 403 before succeeding."""
+    calls = []
+
+    class FakeYDL:
+        def __init__(self, options):
+            self.options = options
+            self.fail = len(calls) < failures
+            calls.append(options)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            if self.fail:
+                raise RuntimeError("unable to download video data: HTTP Error 403: Forbidden")
+            outtmpl = self.options["outtmpl"] % {"ext": "mp4"}
+            Path(outtmpl).parent.mkdir(parents=True, exist_ok=True)
+            Path(outtmpl).write_bytes(b"video")
+            return dict(INFO, format_id="18", requested_downloads=[{"filepath": outtmpl}])
+
+    return types.SimpleNamespace(YoutubeDL=FakeYDL), calls
+
+
 def inspected(path):
     return {
         "path": path, "name": Path(path).name, "duration_seconds": 300.0, "size_bytes": Path(path).stat().st_size,
@@ -194,6 +221,35 @@ class DownloadTests(unittest.TestCase):
         self.assertIn("progress", [kind for kind, _ in events])
         self.assertNotIn("authorization", json.dumps(events).lower())
 
+    def test_youtube_forbidden_download_is_retried_with_a_fresh_extraction(self):
+        module, calls = scripted_module(failures=1)
+        with mock.patch.object(download, "_load_ytdlp", return_value=module), \
+             mock.patch.object(download.media, "inspect_media", side_effect=inspected):
+            result = download.download("https://www.youtube.com/watch?v=abc123", "job4", str(self.staging),
+                                       720, threading.Event(), lambda *args, **kwargs: None)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(Path(result["path"]).is_file())
+
+    def test_non_youtube_forbidden_download_is_not_retried(self):
+        module, calls = scripted_module(failures=1)
+        with mock.patch.object(download, "_load_ytdlp", return_value=module):
+            with self.assertRaises(download.DownloadError) as raised:
+                download.download("https://example.com/v", "job5", str(self.staging), None,
+                                  threading.Event(), lambda *args, **kwargs: None)
+        self.assertEqual(raised.exception.code, "unavailable")
+        self.assertEqual(len(calls), 1)
+        self.assertFalse((self.staging / "job5").exists())
+
+    def test_installed_javascript_runtimes_are_enabled_for_youtube(self):
+        module, calls = scripted_module()
+        with mock.patch.object(download, "_load_ytdlp", return_value=module), \
+             mock.patch.object(download.shutil, "which",
+                               side_effect=lambda name: f"/bin/{name}" if name in ("deno", "node") else None), \
+             mock.patch.object(download.media, "inspect_media", side_effect=inspected):
+            download.download("https://www.youtube.com/watch?v=abc123", "job6", str(self.staging),
+                              720, threading.Event(), lambda *args, **kwargs: None)
+        self.assertEqual(calls[0]["js_runtimes"], {"deno": {}, "node": {}})
+
     def test_cancellation_removes_only_the_job_folder(self):
         keep = self.staging / "other-job"
         keep.mkdir()
@@ -225,6 +281,10 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "media_invalid")
         self.assertFalse((self.staging / "job3").exists())
 
+    def test_forbidden_responses_are_recognised(self):
+        self.assertTrue(download.is_forbidden(RuntimeError("ERROR: unable to download video data: HTTP Error 403: Forbidden")))
+        self.assertFalse(download.is_forbidden(RuntimeError("HTTP Error 404: Not Found")))
+
     def test_missing_ytdlp_reports_dependency_state(self):
         with mock.patch.dict(sys.modules, {"yt_dlp": None}):
             with self.assertRaises(download.DownloadError) as raised:
@@ -232,13 +292,30 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "dependency_missing")
 
 
+class YoutubeHostTests(unittest.TestCase):
+    def test_youtube_hosts_are_recognised(self):
+        for url in ("https://youtube.com/watch?v=a", "https://www.youtube.com/shorts/a",
+                    "https://m.youtube.com/watch?v=a", "https://music.youtube.com/watch?v=a",
+                    "https://youtu.be/a", "https://www.youtube-nocookie.com/embed/a"):
+            with self.subTest(url=url):
+                self.assertTrue(download.is_youtube(url))
+
+    def test_lookalike_hosts_are_not_youtube(self):
+        for url in ("https://example.com/youtube.com", "https://youtube.com.evil.test/a",
+                    "https://notyoutube.com/a"):
+            with self.subTest(url=url):
+                self.assertFalse(download.is_youtube(url))
+
+
 class ErrorClassificationTests(unittest.TestCase):
     def test_permanent_and_transient_failures_are_distinguished(self):
         extractor = type("ExtractorError", (Exception,), {})
+        wrapped = type("DownloadError", (Exception,), {})
         cases = [
             (extractor("Private video. Sign in to confirm"), "authentication_required"),
             (extractor("Video unavailable"), "unavailable"),
             (extractor("HTTP Error 404: Not Found"), "unavailable"),
+            (wrapped("Unable to download webpage: HTTP Error 404: Not Found"), "unavailable"),
             (OSError("Connection reset by peer"), "network_error"),
             (OSError("No space left on device"), "disk_error"),
             (RuntimeError("odd failure"), "download_failed"),

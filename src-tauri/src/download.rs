@@ -70,21 +70,10 @@ pub struct StartDownloadResult {
     pub url: String,
 }
 
-fn worker_path() -> Result<(PathBuf, PathBuf), String> {
-    // `download_worker.py` sits next to the analysis worker; resolve that so a
-    // packaged build and a source checkout both work.
-    let analysis = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../worker/clipper_worker.py");
-    let base = if analysis.is_file() {
-        analysis.parent().map(Path::to_path_buf)
-    } else {
-        None
-    };
-    let base = base.ok_or_else(|| "The bundled Python worker could not be located.".to_string())?;
-    let worker = base.join("download_worker.py");
-    if !worker.is_file() {
-        return Err("The bundled URL import worker could not be located.".into());
-    }
-    Ok((base, worker))
+fn worker_path(app: &AppHandle) -> Result<PathBuf, String> {
+    // `download_worker.py` is bundled next to the analysis worker, so an
+    // installed build finds it in the resource folder.
+    crate::resolve_download_worker(app)
 }
 
 fn worker_command(worker: &Path, args: &[String]) -> Result<Command, String> {
@@ -107,8 +96,7 @@ fn worker_command(worker: &Path, args: &[String]) -> Result<Command, String> {
 
 /// Probe a URL for metadata only. Nothing is downloaded and nothing is stored.
 pub fn probe(app: &AppHandle, state: &Arc<AppState>, url: &str) -> Result<ProbeResult, String> {
-    let _ = app;
-    let (_, worker) = worker_path()?;
+    let worker = worker_path(app)?;
     let job_id = format!("probe-{}", logic::new_job_id());
     let args = vec![
         "--mode".to_string(), "probe".to_string(),
@@ -186,13 +174,22 @@ pub fn probe(app: &AppHandle, state: &Arc<AppState>, url: &str) -> Result<ProbeR
 /// Start a managed download. Progress arrives on the `download-event` channel.
 pub fn start(app: &AppHandle, state: &Arc<AppState>, request: StartDownloadRequest)
     -> Result<StartDownloadResult, String> {
+    start_tracked(app, state, request, None)
+}
+
+/// Start a managed download and relay every worker event to `completion` as
+/// well, so the automatic clipping pipeline can wait for the terminal event
+/// instead of duplicating the yt-dlp orchestration.
+pub fn start_tracked(app: &AppHandle, state: &Arc<AppState>, request: StartDownloadRequest,
+                     completion: Option<mpsc::Sender<Value>>)
+    -> Result<StartDownloadResult, String> {
     {
         let slot = state.download.lock().map_err(|_| "Download lock is unavailable.".to_string())?;
         if slot.is_some() {
             return Err("A URL download is already running. Wait for it to finish or cancel it.".into());
         }
     }
-    let (_, worker) = worker_path()?;
+    let worker = worker_path(app)?;
     let job_id = format!("dl-{}", logic::new_job_id());
     let staging_root = state.data_dir.join("downloads");
     fs::create_dir_all(&staging_root)
@@ -239,7 +236,7 @@ pub fn start(app: &AppHandle, state: &Arc<AppState>, request: StartDownloadReque
     let worker_dir = worker.parent().map(Path::to_path_buf);
     thread::spawn(move || {
         monitor(app_thread, state_thread, thread_job, child, stdout, stderr, cancelling,
-                worker_dir, staging_root);
+                worker_dir, staging_root, completion);
     });
     Ok(StartDownloadResult { job_id, url: request.url })
 }
@@ -341,8 +338,11 @@ fn promote(state: &Arc<AppState>, job_id: &str, staged: &Path, title: &str) -> R
         let temporary = destination.with_extension("partial");
         fs::copy(staged, &temporary)
             .map_err(|error| format!("Could not move the downloaded video: {error}"))?;
-        fs::rename(&temporary, &destination)
-            .map_err(|error| format!("Could not finalize the downloaded video: {error}"))?;
+        if let Err(error) = fs::rename(&temporary, &destination) {
+            // Do not leave a partial copy behind in the library folder.
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("Could not finalize the downloaded video: {error}"));
+        }
         let _ = fs::remove_file(staged);
     }
     let metadata = fs::metadata(&destination)
@@ -357,8 +357,15 @@ fn promote(state: &Arc<AppState>, job_id: &str, staged: &Path, title: &str) -> R
 #[allow(clippy::too_many_arguments)]
 fn monitor(app: AppHandle, state: Arc<AppState>, job_id: String, mut child: Child,
            stdout: impl Read + Send + 'static, stderr: impl Read + Send + 'static,
-           cancelling: Arc<AtomicBool>, worker_dir: Option<PathBuf>, staging_root: PathBuf) {
+           cancelling: Arc<AtomicBool>, worker_dir: Option<PathBuf>, staging_root: PathBuf,
+           completion: Option<mpsc::Sender<Value>>) {
     let _ = worker_dir;
+    let forward = |event: Value| {
+        let _ = app.emit("download-event", event.clone());
+        if let Some(sender) = completion.as_ref() {
+            let _ = sender.send(event);
+        }
+    };
     let (sender, receiver) = mpsc::sync_channel(64);
     spawn_line_reader(stdout, sender, "download worker");
     let stderr_thread = spawn_stderr_reader(stderr);
@@ -408,9 +415,7 @@ fn monitor(app: AppHandle, state: Arc<AppState>, job_id: String, mut child: Chil
                 terminal = true;
                 break;
             }
-            _ => {
-                let _ = app.emit("download-event", event);
-            }
+            _ => forward(event),
         }
     }
     drop(receiver);
@@ -423,23 +428,36 @@ fn monitor(app: AppHandle, state: Arc<AppState>, job_id: String, mut child: Chil
         let title = result.get("title").and_then(Value::as_str).unwrap_or("Downloaded video");
         let finished: Result<(MediaInfo, i64), String> = (|| {
             let destination = promote(&state, &job_id, Path::new(staged), title)?;
-            let media = inspect_media(&destination.to_string_lossy())?;
-            app.asset_protocol_scope().allow_file(&media.path)
-                .map_err(|error| format!("The preview could not access this recording: {error}"))?;
-            let source_id = state.database.lock()
-                .map_err(|_| "Database lock is unavailable.".to_string())?
-                .register_source(&media)?;
-            // Provenance is best-effort: a failure here must not lose a
-            // successfully imported recording.
-            let _ = state.database.lock()
-                .map(|mut database| database.record_download(source_id, &result));
-            Ok((media, source_id))
+            let registered: Result<(MediaInfo, i64), String> = (|| {
+                let media = inspect_media(&destination.to_string_lossy())?;
+                app.asset_protocol_scope().allow_file(&media.path)
+                    .map_err(|error| format!("The preview could not access this recording: {error}"))?;
+                let source_id = state.database.lock()
+                    .map_err(|_| "Database lock is unavailable.".to_string())?
+                    .register_source(&media)?;
+                Ok((media, source_id))
+            })();
+            match registered {
+                Ok((media, source_id)) => {
+                    // Provenance is best-effort: a failure here must not lose a
+                    // successfully imported recording.
+                    let _ = state.database.lock()
+                        .map(|mut database| database.record_download(source_id, &result));
+                    Ok((media, source_id))
+                }
+                Err(message) => {
+                    // The file was already promoted out of staging, so a failed
+                    // registration must not leave an orphan in the library.
+                    let _ = fs::remove_file(&destination);
+                    Err(message)
+                }
+            }
         })();
         match finished {
             Ok((media, source_id)) => {
-                let _ = app.emit("download-event", json!({
+                forward(json!({
                     "job_id": job_id, "type": "imported", "progress": 100,
-                    "media": media, "sourceId": source_id,
+                    "title": title, "media": media, "sourceId": source_id,
                 }));
             }
             Err(message) => {
@@ -452,14 +470,14 @@ fn monitor(app: AppHandle, state: Arc<AppState>, job_id: String, mut child: Chil
         if !was_cancelled {
             let detail = if diagnostics.trim().is_empty() { String::new() }
                 else { format!(" ({})", diagnostics.trim().chars().take(300).collect::<String>()) };
-            let _ = app.emit("download-event", json!({
+            forward(json!({
                 "job_id": job_id, "type": "error",
                 "message": format!("{message}{detail}"),
             }));
         }
     }
     if !terminal || was_cancelled {
-        let _ = app.emit("download-event", json!({
+        forward(json!({
             "job_id": job_id, "type": "cancelled",
             "message": "The download was cancelled.",
         }));

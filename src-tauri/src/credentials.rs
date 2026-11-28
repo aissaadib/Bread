@@ -208,6 +208,36 @@ pub fn has_postiz_key() -> bool {
     matches!(load_postiz_key(), Ok(Some(_)))
 }
 
+/// Generic named-secret access, used by the YouTube integration for its OAuth
+/// refresh token and Google client secret. Targets are fixed constants in the
+/// calling module and never user input.
+pub(crate) fn store_platform(target: &str, secret: &str) -> Result<(), String> {
+    if !valid_secret(secret) {
+        return Err("That credential is malformed.".into());
+    }
+    platform::store(target, secret)
+}
+
+pub(crate) fn load_platform(target: &str) -> Result<Option<String>, String> {
+    platform::load(target)
+}
+
+pub(crate) fn delete_platform(target: &str) -> Result<bool, String> {
+    platform::delete(target)
+}
+
+pub(crate) fn has_platform(target: &str) -> bool {
+    matches!(load_platform(target), Ok(Some(_)))
+}
+
+/// OAuth secrets are longer and may contain punctuation, so they get their own
+/// shape check instead of the API-key rules above.
+fn valid_secret(secret: &str) -> bool {
+    let trimmed = secret.trim();
+    (8..=8192).contains(&trimmed.len())
+        && !trimmed.chars().any(|character| character.is_whitespace() || character.is_control())
+}
+
 pub fn legacy_gemini_key() -> Result<Option<String>, String> {
     platform::load(LEGACY_GEMINI_TARGET)
 }
