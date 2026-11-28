@@ -1,4 +1,4 @@
-mod ai;
+mod auto_clips;
 mod credentials;
 mod download;
 mod exports;
@@ -6,6 +6,9 @@ mod logic;
 mod postiz;
 mod storage;
 mod workers;
+mod youtube;
+mod youtube_metadata;
+mod youtube_store;
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -31,13 +34,14 @@ pub(crate) struct AppState {
     pub(crate) workers: Mutex<HashMap<String, ChildStdin>>,
     pub(crate) export: Mutex<Option<exports::ActiveExport>>,
     pub(crate) download: Mutex<Option<download::ActiveDownload>>,
-    pub(crate) ai: Mutex<Option<ai::ActiveAi>>,
+    pub(crate) auto: Mutex<Option<std::sync::Arc<auto_clips::ActiveAuto>>>,
+    pub(crate) youtube: Mutex<youtube::YoutubeRuntime>,
     pub(crate) data_dir: PathBuf,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct MediaInfo {
+pub(crate) struct MediaInfo {
     path: String,
     name: String,
     duration_seconds: f64,
@@ -77,6 +81,13 @@ async fn register_media(app: AppHandle, state: State<'_, Arc<AppState>>, path: S
 #[tauri::command]
 fn list_history(state: State<'_, Arc<AppState>>) -> Result<Vec<HistoryEntry>, String> {
     state.database.lock().map_err(|_| "Database lock is unavailable.".to_string())?.history()
+}
+
+#[tauri::command]
+fn analysis_detail(state: State<'_, Arc<AppState>>, job_id: String)
+    -> Result<Option<storage::AnalysisDetail>, String> {
+    state.database.lock().map_err(|_| "Database lock is unavailable.".to_string())?
+        .analysis_detail(&job_id)
 }
 
 #[tauri::command]
@@ -149,15 +160,125 @@ fn cancel_url_download(state: State<'_, Arc<AppState>>, job_id: String) -> Resul
     download::cancel(state.inner(), &job_id)
 }
 
+/// The one-action workflow: download, analyse with ClipsAI, render every clip.
+#[tauri::command]
+fn start_auto_clips(app: AppHandle, state: State<'_, Arc<AppState>>, url: String)
+    -> Result<Value, String> {
+    auto_clips::start(&app, state.inner(), &url)
+}
+
+#[tauri::command]
+fn cancel_auto_clips(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    auto_clips::cancel(state.inner())
+}
+
+#[tauri::command]
+fn open_auto_folder(state: State<'_, Arc<AppState>>, pipeline_id: String) -> Result<(), String> {
+    auto_clips::open_folder(state.inner(), &pipeline_id)
+}
+
+// --- YouTube channel publishing -------------------------------------------
+
+#[tauri::command]
+fn youtube_state(state: State<'_, Arc<AppState>>) -> Result<youtube::YoutubeState, String> {
+    youtube::snapshot(state.inner())
+}
+
+#[tauri::command]
+fn youtube_configure(state: State<'_, Arc<AppState>>, client_id: String, client_secret: String)
+    -> Result<youtube::YoutubeState, String> {
+    youtube::configure(state.inner(), &client_id, &client_secret)
+}
+
+#[tauri::command]
+fn youtube_configure_secret(state: State<'_, Arc<AppState>>, client_secret: String)
+    -> Result<youtube::YoutubeState, String> {
+    youtube::configure_secret_only(state.inner(), &client_secret)
+}
+
+#[tauri::command]
+fn youtube_connect(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    youtube::connect(&app, state.inner())
+}
+
+#[tauri::command]
+fn youtube_refresh(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<youtube::YoutubeState, String> {
+    youtube::refresh_connection(&app, state.inner())
+}
+
+#[tauri::command]
+fn youtube_disconnect(state: State<'_, Arc<AppState>>) -> Result<youtube::YoutubeState, String> {
+    youtube::disconnect(state.inner())
+}
+
+#[tauri::command]
+fn youtube_queue(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Vec<youtube::QueueEntry>, String> {
+    youtube::queue(&app, state.inner())
+}
+
+#[tauri::command]
+fn youtube_edit_metadata(state: State<'_, Arc<AppState>>, edit: youtube::MetadataEdit)
+    -> Result<youtube_store::YoutubeUpload, String> {
+    youtube::edit_metadata(state.inner(), edit)
+}
+
+#[tauri::command]
+fn youtube_upload(app: AppHandle, state: State<'_, Arc<AppState>>, request: youtube::UploadRequest)
+    -> Result<youtube::UploadOutcome, String> {
+    youtube::start_upload(&app, state.inner(), request)
+}
+
+#[tauri::command]
+fn youtube_retry_upload(app: AppHandle, state: State<'_, Arc<AppState>>, upload_id: String)
+    -> Result<youtube_store::YoutubeUpload, String> {
+    youtube::retry_upload(&app, state.inner(), &upload_id)
+}
+
+#[tauri::command]
+fn youtube_cancel_upload(state: State<'_, Arc<AppState>>, upload_id: String) -> Result<(), String> {
+    youtube::cancel_upload(state.inner(), &upload_id)
+}
+
+#[tauri::command]
+async fn youtube_check_processing(state: State<'_, Arc<AppState>>, upload_id: String)
+    -> Result<youtube_store::YoutubeUpload, String> {
+    let state = Arc::clone(state.inner());
+    youtube::check_processing(&state, &upload_id).await
+}
+
+#[tauri::command]
+fn youtube_cleanup_clip(app: AppHandle, state: State<'_, Arc<AppState>>, upload_id: String)
+    -> Result<youtube_store::YoutubeUpload, String> {
+    youtube::cleanup_clip(&app, state.inner(), &upload_id)
+}
+
+#[tauri::command]
+fn youtube_cleanup_source(app: AppHandle, state: State<'_, Arc<AppState>>, source_id: i64)
+    -> Result<youtube::StorageReport, String> {
+    youtube::cleanup_source(&app, state.inner(), source_id)
+}
+
+#[tauri::command]
+fn youtube_storage_report(app: AppHandle, state: State<'_, Arc<AppState>>)
+    -> Result<youtube::StorageReport, String> {
+    youtube::storage_report(&app, state.inner())
+}
+
+#[tauri::command]
+fn youtube_save_settings(state: State<'_, Arc<AppState>>, settings: youtube::YoutubeSettings)
+    -> Result<youtube::YoutubeSettings, String> {
+    youtube::save_settings(state.inner(), settings)
+}
+
 #[tauri::command]
 fn postiz_state(state: State<'_, Arc<AppState>>) -> Result<postiz::PostizState, String> {
     postiz::state_snapshot(state.inner())
 }
 
 #[tauri::command]
-fn postiz_connect(state: State<'_, Arc<AppState>>, base_url: String, key: String)
+fn postiz_connect(app: AppHandle, state: State<'_, Arc<AppState>>, base_url: String, key: String)
     -> Result<postiz::PostizState, String> {
-    postiz::connect(state.inner(), &base_url, &key)
+    postiz::connect(&app, state.inner(), &base_url, &key)
 }
 
 #[tauri::command]
@@ -166,8 +287,8 @@ fn postiz_disconnect(state: State<'_, Arc<AppState>>) -> Result<postiz::PostizSt
 }
 
 #[tauri::command]
-fn postiz_channels(state: State<'_, Arc<AppState>>) -> Result<Vec<Value>, String> {
-    postiz::channels(state.inner())
+fn postiz_channels(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Vec<Value>, String> {
+    postiz::channels(&app, state.inner())
 }
 
 #[tauri::command]
@@ -183,82 +304,31 @@ fn postiz_publications(state: State<'_, Arc<AppState>>, export_id: Option<String
 }
 
 #[tauri::command]
-fn postiz_refresh_publication(state: State<'_, Arc<AppState>>, publication_id: String)
+fn postiz_refresh_publication(app: AppHandle, state: State<'_, Arc<AppState>>, publication_id: String)
     -> Result<storage::Publication, String> {
-    postiz::refresh(state.inner(), &publication_id)
+    postiz::refresh(&app, state.inner(), &publication_id)
 }
 
 #[tauri::command]
-fn postiz_delete_publication(state: State<'_, Arc<AppState>>, publication_id: String)
+fn postiz_delete_publication(app: AppHandle, state: State<'_, Arc<AppState>>, publication_id: String)
     -> Result<storage::Publication, String> {
-    postiz::delete(state.inner(), &publication_id)
-}
-
-#[tauri::command]
-fn ai_state(state: State<'_, Arc<AppState>>) -> Result<ai::AiState, String> {
-    ai::snapshot(state.inner())
-}
-
-#[tauri::command]
-fn ai_save_provider(state: State<'_, Arc<AppState>>, profile: ai::ProviderProfile)
-    -> Result<ai::AiState, String> {
-    ai::save_provider(state.inner(), profile)
-}
-
-#[tauri::command]
-fn ai_delete_provider(state: State<'_, Arc<AppState>>, id: String) -> Result<ai::AiState, String> {
-    ai::delete_provider(state.inner(), &id)
-}
-
-#[tauri::command]
-fn ai_set_active_provider(state: State<'_, Arc<AppState>>, id: String)
-    -> Result<ai::AiState, String> {
-    ai::set_active_provider(state.inner(), &id)
-}
-
-#[tauri::command]
-fn ai_store_provider_key(state: State<'_, Arc<AppState>>, id: String, key: String)
-    -> Result<ai::AiState, String> {
-    ai::store_key(state.inner(), &id, &key)
-}
-
-#[tauri::command]
-fn ai_clear_provider_key(state: State<'_, Arc<AppState>>, id: String)
-    -> Result<ai::AiState, String> {
-    ai::clear_key(state.inner(), &id)
-}
-
-#[tauri::command]
-fn ai_test_provider(app: AppHandle, state: State<'_, Arc<AppState>>, id: String,
-                    probe: String) -> Result<ai::ProbeResult, String> {
-    ai::probe(&app, state.inner(), &id, &probe)
-}
-
-#[tauri::command]
-fn ai_provider_models(app: AppHandle, state: State<'_, Arc<AppState>>, id: String)
-    -> Result<Vec<String>, String> {
-    ai::discover_models(&app, state.inner(), &id)
-}
-
-#[tauri::command]
-fn ai_save_settings(state: State<'_, Arc<AppState>>, request: ai::SaveAiSettings)
-    -> Result<ai::AiState, String> {
-    ai::save_settings(state.inner(), request)
-}
-
-#[tauri::command]
-fn start_ai_analysis(app: AppHandle, state: State<'_, Arc<AppState>>, job_id: String)
-    -> Result<(), String> {
-    ai::start(&app, state.inner(), &job_id)
-}
-
-#[tauri::command]
-fn cancel_ai_analysis(state: State<'_, Arc<AppState>>, job_id: String) -> Result<(), String> {
-    ai::cancel(state.inner(), &job_id)
+    postiz::delete(&app, state.inner(), &publication_id)
 }
 
 #[tauri::command]
 fn start_analysis(app: AppHandle, state: State<'_, Arc<AppState>>, path: String) -> Result<String, String> {
+    start_analysis_tracked(&app, state.inner(), &path, true, None)
+}
+
+/// Run the ClipsAI worker for a registered source.
+///
+/// `completion` receives a copy of every worker event so the automatic clipping
+/// pipeline can follow one job from download through ClipsAI to rendering. The
+/// manual flow passes `None` and keeps listening to `analysis-event` only.
+pub(crate) fn start_analysis_tracked(app: &AppHandle, state: &Arc<AppState>, path: &str,
+                                     preview_clips: bool,
+                                     completion: Option<mpsc::Sender<Value>>) -> Result<String, String> {
+    let app = app.clone();
     let mut active_workers = state.workers.lock().map_err(|_| "Worker lock is unavailable.".to_string())?;
     if !active_workers.is_empty() {
         return Err("An analysis is already running. Wait for it to finish or cancel it first.".into());
@@ -271,7 +341,7 @@ fn start_analysis(app: AppHandle, state: State<'_, Arc<AppState>>, path: String)
             .ok_or_else(|| "Import this recording before starting analysis.".to_string())?;
         (source_id, database.source_duration_seconds(source_id)?)
     };
-    let output_dir = clip_output_dir(&app, &path)?;
+    let output_dir = if preview_clips { Some(clip_output_dir(&app, path)?) } else { None };
     let idle_timeout = worker_idle_timeout(duration_seconds);
     let job_id = new_job_id();
     state.database.lock().map_err(|_| "Database lock is unavailable.".to_string())?
@@ -280,10 +350,13 @@ fn start_analysis(app: AppHandle, state: State<'_, Arc<AppState>>, path: String)
     let mut command = Command::new(python);
     command.args(python_args)
         .arg(worker_path)
-        .arg("--path").arg(&path)
-        .arg("--output-dir").arg(&output_dir)
+        .arg("--path").arg(path)
         .arg("--job-id").arg(&job_id)
-        .arg("--config-json").arg(DEFAULT_ANALYSIS_CONFIG)
+        .arg("--config-json").arg(DEFAULT_ANALYSIS_CONFIG);
+    if let Some(output_dir) = output_dir.as_ref() {
+        command.arg("--output-dir").arg(output_dir);
+    }
+    command
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .env("PYTHONDONTWRITEBYTECODE", "1");
     #[cfg(windows)]
@@ -306,23 +379,28 @@ fn start_analysis(app: AppHandle, state: State<'_, Arc<AppState>>, path: String)
     active_workers.insert(job_id.clone(), stdin);
 
     let app_thread = app.clone();
-    let state_thread = Arc::clone(state.inner());
+    let state_thread = Arc::clone(state);
     let thread_job_id = job_id.clone();
     thread::spawn(move || {
-        monitor_worker(app_thread, state_thread, thread_job_id, child, stdout, stderr, idle_timeout);
+        monitor_worker(app_thread, state_thread, thread_job_id, child, stdout, stderr,
+                       idle_timeout, completion);
     });
     Ok(job_id)
 }
 
 #[tauri::command]
 fn cancel_analysis(state: State<'_, Arc<AppState>>, job_id: String) -> Result<(), String> {
+    cancel_analysis_job(state.inner(), &job_id)
+}
+
+pub(crate) fn cancel_analysis_job(state: &Arc<AppState>, job_id: &str) -> Result<(), String> {
     let mut workers = state.workers.lock().map_err(|_| "Worker lock is unavailable.".to_string())?;
-    let input = workers.get_mut(&job_id).ok_or_else(|| "This analysis is no longer running.".to_string())?;
+    let input = workers.get_mut(job_id).ok_or_else(|| "This analysis is no longer running.".to_string())?;
     serde_json::to_writer(&mut *input, &json!({"command":"cancel","job_id":job_id}))
         .map_err(|error| format!("Could not send cancellation: {error}"))?;
     input.write_all(b"\n").and_then(|_| input.flush()).map_err(|error| format!("Could not send cancellation: {error}"))?;
     state.database.lock().map_err(|_| "Database lock is unavailable.".to_string())?
-        .mark_cancelling(&job_id)?;
+        .mark_cancelling(job_id)?;
     Ok(())
 }
 
@@ -424,14 +502,25 @@ pub(crate) fn resolve_export_worker(app: &AppHandle) -> Result<PathBuf, String> 
     }
 }
 
-pub(crate) fn resolve_ai_worker(app: &AppHandle) -> Result<PathBuf, String> {
-    let worker = resolve_worker(app)?;
-    let ai_worker = worker.with_file_name("ai_worker.py");
-    if ai_worker.is_file() {
-        Ok(ai_worker)
+/// Resolve a Python script that is bundled next to `clipper_worker.py`.
+///
+/// Both a source checkout and an installed build go through `resolve_worker`, so
+/// no build-machine path is ever used to find a script.
+pub(crate) fn resolve_worker_script(app: &AppHandle, file: &str, label: &str) -> Result<PathBuf, String> {
+    let script = resolve_worker(app)?.with_file_name(file);
+    if script.is_file() {
+        Ok(script)
     } else {
-        Err("The bundled cloud AI worker could not be located.".into())
+        Err(format!("The bundled {label} could not be located."))
     }
+}
+
+pub(crate) fn resolve_download_worker(app: &AppHandle) -> Result<PathBuf, String> {
+    resolve_worker_script(app, "download_worker.py", "URL import worker")
+}
+
+pub(crate) fn resolve_postiz_client(app: &AppHandle) -> Result<PathBuf, String> {
+    resolve_worker_script(app, "postiz_client.py", "Postiz client")
 }
 
 fn safe_folder_name(media_path: &str) -> String {
@@ -457,18 +546,45 @@ fn clip_output_dir(app: &AppHandle, media_path: &str) -> Result<PathBuf, String>
     Ok(folder)
 }
 
-fn short_export_dir(app: &AppHandle, media_path: &str) -> Result<PathBuf, String> {
+/// A folder name for a remote video title: filesystem-safe, never a Windows
+/// reserved device name, and short enough to leave room for clip file names.
+fn safe_folder_title(title: &str) -> String {
+    let truncated: String = title.trim().chars().take(80).collect();
+    let mut safe_name: String = truncated.chars()
+        .map(|character| if character.is_control() || "<>:\"/\\|?*".contains(character) { '_' } else { character })
+        .collect();
+    safe_name = safe_name.split_whitespace().collect::<Vec<_>>().join(" ");
+    safe_name = safe_name.trim_matches([' ', '.']).to_string();
+    if safe_name.is_empty() {
+        return "Untitled video".to_string();
+    }
+    let reserved = safe_name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(reserved.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9") {
+        return format!("{safe_name} video");
+    }
+    safe_name
+}
+
+fn short_export_dir(app: &AppHandle, media_path: &str, title: Option<&str>) -> Result<PathBuf, String> {
     let downloads = app.path().download_dir()
         .map_err(|error| format!("Could not find the Downloads folder: {error}"))?;
-    let folder = downloads.join("Bread Shorts").join(safe_folder_name(media_path));
+    let folder_name = match title {
+        Some(title) => safe_folder_title(title),
+        None => safe_folder_name(media_path),
+    };
+    let folder = downloads.join("Bread Shorts").join(folder_name);
     fs::create_dir_all(&folder)
         .map_err(|error| format!("Could not create the short-form export folder: {error}"))?;
     Ok(folder)
 }
 
+pub(crate) fn auto_export_dir(app: &AppHandle, title: &str) -> Result<PathBuf, String> {
+    short_export_dir(app, "", Some(title))
+}
+
 #[tauri::command]
 fn default_export_dir(app: AppHandle, source_path: String) -> Result<String, String> {
-    short_export_dir(&app, &source_path).map(|folder| folder.to_string_lossy().to_string())
+    short_export_dir(&app, &source_path, None).map(|folder| folder.to_string_lossy().to_string())
 }
 
 pub(crate) fn resolve_python() -> Result<(PathBuf, Vec<std::ffi::OsString>), String> {
@@ -521,7 +637,13 @@ pub use logic::{new_job_id, worker_idle_timeout};
 
 fn monitor_worker(app: AppHandle, state: Arc<AppState>, job_id: String, mut child: Child,
                   stdout: impl Read + Send + 'static, stderr: impl Read + Send + 'static,
-                  idle_timeout: Duration) {
+                  idle_timeout: Duration, completion: Option<mpsc::Sender<Value>>) {
+    let forward = |event: Value| {
+        let _ = app.emit("analysis-event", event.clone());
+        if let Some(sender) = completion.as_ref() {
+            let _ = sender.send(event);
+        }
+    };
     let (output_sender, output_receiver) = mpsc::sync_channel(32);
     let stdout_thread = workers::spawn_line_reader(stdout, output_sender, "Python worker");
     let stderr_thread = workers::spawn_stderr_reader(stderr);
@@ -574,7 +696,7 @@ fn monitor_worker(app: AppHandle, state: Arc<AppState>, job_id: String, mut chil
                     break;
                 }
                 terminal |= matches!(kind, "complete" | "error" | "cancelled");
-                let _ = app.emit("analysis-event", event);
+                forward(event);
             }
             Err(error) => {
                 invalid_message = Some(error);
@@ -599,7 +721,7 @@ fn monitor_worker(app: AppHandle, state: Arc<AppState>, job_id: String, mut chil
         if let Ok(mut database) = state.database.lock() {
             let _ = database.update_event(&event);
         }
-        let _ = app.emit("analysis-event", event);
+        forward(event);
     }
     if let Ok(mut workers) = state.workers.lock() {
         workers.remove(&job_id);
@@ -615,6 +737,15 @@ pub fn run() {
                 None => app.path().app_data_dir()?,
             };
             fs::create_dir_all(&data_dir)?;
+            // Nothing can be downloading or rendering while the app starts, so
+            // staging media and unconsumed export requests left behind by a
+            // hard shutdown are disposable and must not leak into a retry.
+            for stale in ["downloads", "export-requests"] {
+                let folder = data_dir.join(stale);
+                if folder.is_dir() {
+                    let _ = fs::remove_dir_all(&folder);
+                }
+            }
             let data_path = data_dir.join("bread.sqlite3");
             let database = Database::open(&data_path).map_err(std::io::Error::other)?;
             app.manage(Arc::new(AppState {
@@ -622,7 +753,8 @@ pub fn run() {
                 workers: Mutex::new(HashMap::new()),
                 export: Mutex::new(None),
                 download: Mutex::new(None),
-                ai: Mutex::new(None),
+                auto: Mutex::new(None),
+                youtube: Mutex::new(youtube::YoutubeRuntime::default()),
                 data_dir,
             }));
             Ok(())
@@ -631,13 +763,17 @@ pub fn run() {
             register_media, list_history, start_analysis, cancel_analysis,
             get_caption_data, default_export_dir, start_short_export, retry_short_export,
             cancel_short_export, list_exports, open_short_export, reveal_short_export,
-            ai_state, ai_save_provider, ai_delete_provider, ai_set_active_provider,
-            ai_store_provider_key, ai_clear_provider_key, ai_test_provider,
-            ai_provider_models, ai_save_settings, start_ai_analysis, cancel_ai_analysis,
+            analysis_detail,
             probe_media_url, start_url_download, cancel_url_download,
+            start_auto_clips, cancel_auto_clips, open_auto_folder,
             postiz_state, postiz_connect, postiz_disconnect, postiz_channels,
             postiz_publish, postiz_publications, postiz_refresh_publication,
             postiz_delete_publication,
+            youtube_state, youtube_configure, youtube_configure_secret, youtube_connect,
+            youtube_refresh, youtube_disconnect, youtube_queue, youtube_edit_metadata,
+            youtube_upload, youtube_retry_upload, youtube_cancel_upload,
+            youtube_check_processing, youtube_cleanup_clip, youtube_cleanup_source,
+            youtube_storage_report, youtube_save_settings,
         ])
         .run(tauri::generate_context!())
         .expect("Bread desktop runtime failed");

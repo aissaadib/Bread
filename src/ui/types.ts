@@ -26,17 +26,10 @@ export type Candidate = {
   titleSource: string;
   clipPath: string | null;
   origin?: string;
-  aiTitle?: string | null;
-  aiEventType?: string | null;
-  aiReason?: string | null;
-  aiScore?: number | null;
-  aiPeakMs?: number | null;
-  aiFocusX?: number | null;
-  aiFocusY?: number | null;
-  combinedScore?: number | null;
-  aiProvider?: string | null;
-  aiModel?: string | null;
-  aiIsHighlight?: boolean | null;
+  boundarySource?: string | null;
+  segmentText?: string | null;
+  sentenceCount?: number;
+  speechCoverage?: number | null;
 };
 
 export type HistoryEntry = {
@@ -49,13 +42,9 @@ export type HistoryEntry = {
   createdAt: string;
   errorMessage: string | null;
   notices: string[];
-  aiStatus?: string;
-  aiError?: string | null;
-  aiModel?: string | null;
-  aiWindows?: number;
-  aiMessage?: string | null;
-  aiProvider?: string | null;
-  aiInputMode?: string | null;
+  analysisEngine: string;
+  analysisModel: string | null;
+  transcriptSegments: number;
   candidates: Candidate[];
 };
 
@@ -79,6 +68,46 @@ export type CaptionData = {
   segments: CaptionSegment[];
 };
 
+export type TranscriptSentence = {
+  text: string;
+  start_ms: number;
+  end_ms: number;
+  start_char: number | null;
+  end_char: number | null;
+};
+
+export type AnalysisSegmentation = {
+  engine?: string;
+  engine_version?: string;
+  sentences?: TranscriptSentence[];
+  sentence_count?: number;
+  candidate_count?: number;
+  text?: string;
+  language?: string | null;
+};
+
+export type AnalysisDetail = {
+  jobId: string;
+  engine: string;
+  model: string | null;
+  status: string;
+  transcript: CaptionSegment[];
+  segmentation: AnalysisSegmentation;
+  stats: {
+    engine?: string;
+    engine_version?: string;
+    model?: string;
+    embedding_model?: string;
+    device?: string;
+    compute_type?: string;
+    embedding_device?: string;
+    language?: string | null;
+    word_count?: number;
+    raw_clip_count?: number;
+    total_seconds?: number;
+  };
+};
+
 export type FramingAspect = "vertical" | "square" | "original";
 export type FramingMode = "full_frame" | "crop" | "original";
 
@@ -91,9 +120,6 @@ export type StudioClip = {
   endMs: number;
   detectedStartMs: number;
   detectedEndMs: number;
-  aiFocusX?: number | null;
-  aiFocusY?: number | null;
-  aiEventType?: string | null;
 };
 
 export type ExportRecord = {
@@ -119,6 +145,12 @@ export type ExportRecord = {
   errorMessage: string | null;
   createdAt: string;
   updatedAt: string;
+  smartReframe: boolean;
+  captionStyle: string;
+  framingMode: string | null;
+  framingFaces: number;
+  captionsRendered: boolean;
+  finalDurationMs: number | null;
 };
 
 export type ExportEvent = {
@@ -139,45 +171,6 @@ export type ExportEvent = {
 export type StartExportResult = {
   batchId: string;
   exports: ExportRecord[];
-};
-
-export type AiProviderKind = "gemini" | "groq" | "ollama" | "custom";
-
-export type AiProviderProfile = {
-  id: string;
-  name: string;
-  kind: AiProviderKind;
-  baseUrl: string;
-  model: string;
-  protocol: string;
-  capabilities: string[];
-  verifiedCapabilities: string[];
-  maxImages: number;
-  reasoningModel: string | null;
-  inputMode: string;
-  status: string;
-  lastTestedAt: string | null;
-  lastError: string | null;
-  hasKey: boolean;
-};
-
-export type AiCatalogModel = {
-  id: string;
-  capabilities: string[];
-  maxImages: number;
-  note: string;
-};
-
-export type AiCatalogKind = {
-  kind: AiProviderKind;
-  label: string;
-  protocols: string[];
-  baseUrl: string;
-  capabilities: string[];
-  models: AiCatalogModel[];
-  documentation: string | null;
-  requiresKey?: boolean;
-  note?: string;
 };
 
 export type DownloadRecord = {
@@ -223,6 +216,53 @@ export type DownloadEvent = {
   sourceId?: number;
 };
 
+export type AutoClip = {
+  exportId: string;
+  candidateId: number | null;
+  title: string;
+  startMs: number;
+  endMs: number;
+  peakMs: number;
+  outputPath: string | null;
+  status: string;
+  errorMessage: string | null;
+  framingMode: string | null;
+  framingFaces: number;
+  captionsRendered: boolean;
+  finalDurationMs: number | null;
+  fallbackReason?: string | null;
+  trimmedAtLimit?: boolean | null;
+};
+
+export type AutoResult = {
+  pipelineId: string;
+  title: string;
+  url: string;
+  sourcePath: string;
+  jobId: string;
+  outputDir: string | null;
+  media: MediaInfo;
+  clips: AutoClip[];
+  created: number;
+  failed: number;
+  notes: string[];
+  message: string;
+};
+
+export type AutoEvent = {
+  pipelineId: string;
+  type: string;
+  stage?: string;
+  progress?: number;
+  message?: string;
+  title?: string;
+  candidates?: number;
+  rendered?: number;
+  failed?: number;
+  cancelling?: boolean;
+  result?: AutoResult;
+};
+
 export type PostizChannel = {
   id: string;
   name: string;
@@ -255,104 +295,115 @@ export type PostizState = {
   organization: string | null;
 };
 
-export type AiEventType = { id: string; label: string };
+export type YoutubePrivacy = "private" | "unlisted" | "public";
 
-export type AiCatalog = {
-  capabilities: Record<string, string>;
-  kinds: AiCatalogKind[];
-  inputModes: Record<string, { label: string; requires: string }>;
+export type YoutubeSettings = {
+  defaultPrivacy: YoutubePrivacy;
+  autoQueue: boolean;
+  requireReview: boolean;
+  deleteClipAfterProcessing: boolean;
+  deleteSourceAfterUploads: boolean;
 };
 
-export type AiState = {
-  profiles: AiProviderProfile[];
-  activeId: string | null;
-  enabled: boolean;
-  maxWindows: number;
-  framesPerWindow: number;
-  maxClips: number;
-  clipSeconds: number;
-  sensitivity: number;
-  gameCategory: string;
-  includeEvents: string[];
-  excludeEvents: string[];
-  customInstructions: string;
-  eventTypes: AiEventType[];
-  consentAccepted: boolean;
-  consentProvider: string | null;
-  privacyNote: string;
-  privacyProvider: string | null;
-  privacyMode: string | null;
-  privacySends: string[];
-  privacyDocumentation: string | null;
-  catalog: AiCatalog;
-  ready: boolean;
-  readyReason: string | null;
+export type YoutubeAccount = {
+  channelId: string;
+  channelTitle: string;
+  channelHandle: string | null;
+  avatarUrl: string | null;
+  scopes: string;
+  connectedAt: string;
+  refreshedAt: string | null;
 };
 
-export type AiProbeResult = {
-  ok: boolean;
-  probe: string;
-  provider: string;
-  model: string;
-  message: string;
-  latencyMs: number | null;
-  capabilities: string[];
-  status: string;
-  code: string | null;
+export type YoutubeState = {
+  configured: boolean;
+  connected: boolean;
+  channel: YoutubeAccount | null;
+  settings: YoutubeSettings;
+  clientIdSetting: string | null;
+  uploading: number;
+  lastError: string | null;
 };
 
-export type AiAssessmentItem = {
-  candidateId: number | null;
-  windowStartMs: number;
-  windowEndMs: number;
-  origin: string;
-  isHighlight: boolean;
-  eventType: string;
-  interestScore: number;
-  confidence?: number;
-  category?: string;
-  peakMs: number | null;
-  clipStartMs?: number;
-  clipEndMs?: number;
-  clipAllowed?: boolean;
-  filtered?: string;
-  provenance?: string;
-  reason: string;
-  aiTitle: string | null;
-  focusX: number | null;
-  focusY: number | null;
-  mostlyMenu: boolean | null;
-  combinedScore: number;
-  model: string;
-  provider?: string;
-  inputMode?: string;
-  models?: string[];
-  peakOffsetSeconds?: number | null;
-  visualFocus?: { x: number; y: number } | null;
-  assessedAt?: string;
-  rejected?: boolean;
+export type YoutubeUpload = {
+  id: string;
+  exportId: string;
+  sourceId: number | null;
+  filePath: string;
+  fileSizeBytes: number | null;
+  channelId: string | null;
+  title: string;
+  description: string;
+  tags: string[];
+  categoryId: string;
+  privacy: YoutubePrivacy;
+  madeForKids: boolean | null;
+  metadataSource: string;
+  state: string;
+  stage: string;
+  progress: number;
+  bytesSent: number;
+  videoId: string | null;
+  videoUrl: string | null;
+  processingStatus: string | null;
+  processingProgress: number | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  attempts: number;
+  uploadedAt: string | null;
+  processedAt: string | null;
+  localDeletedAt: string | null;
+  localDeleteVerified: boolean;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type YoutubeQueueEntry = {
+  exportId: string;
+  jobId: string;
+  sourceId: number;
+  clipTitle: string;
+  sourcePath: string;
+  sourceName: string;
+  sourceTitle: string | null;
+  uploader: string | null;
+  segmentText: string | null;
+  startMs: number;
+  endMs: number;
+  outputPath: string | null;
+  createdAt: string;
+  aspect: string;
+  upload: YoutubeUpload | null;
+  filePresent: boolean;
+  fileSizeBytes: number;
+  shortsEligible: boolean;
+  shortsNote: string | null;
+};
+
+export type YoutubeStorageReport = {
+  totalClipBytes: number;
+  recoveredBytes: number;
+  removedClipCount: number;
+  retainedSources: number;
+  uploadedClips: number;
+  pendingUploads: number;
+};
+
+export type YoutubeUploadOutcome = {
+  items: YoutubeUpload[];
+  errors: string[];
+};
+
+export type YoutubeEvent = {
+  type: string;
+  uploadId?: string;
+  exportId?: string;
+  progress?: number;
+  bytesSent?: number;
+  totalBytes?: number;
+  videoId?: string;
+  videoUrl?: string;
   code?: string;
   message?: string;
-};
-
-export type AiEvent = {
-  type: string;
-  jobId?: string;
-  total?: number;
-  assessed?: number;
-  failed?: number;
-  rejected?: number;
-  model?: string;
-  message?: string | null;
-  rateLimited?: boolean;
-  cancelled?: boolean;
-  stage?: string;
-  progress?: number;
-  item?: AiAssessmentItem;
-  provider?: string;
-  local?: boolean;
-  maxClips?: number;
-  inputMode?: string;
-  inputModeLabel?: string;
-  models?: string[];
+  channel?: { id: string; title: string; handle: string | null; avatar: string | null };
 };

@@ -57,12 +57,10 @@ pub fn new_export_id() -> String {
     new_prefixed_id("short")
 }
 
-pub fn new_ai_id() -> String {
-    new_prefixed_id("ai")
-}
-
 pub const MIN_CLIP_SECONDS: f64 = 1.0;
-pub const MAX_CLIP_SECONDS: f64 = 180.0;
+/// Hard Reel ceiling. The candidate generator and the renderer enforce the same
+/// value, so no setting or stale record can produce a longer file.
+pub const MAX_CLIP_SECONDS: f64 = 60.0;
 
 /// Validate and normalize short-form export settings. `original` output always
 /// uses the untouched source framing, regardless of the selected mode.
@@ -104,7 +102,7 @@ pub fn validate_clip_range(start_ms: u64, end_ms: u64, duration_ms: u64) -> Resu
         return Err("Short-form clips must be at least 1 second long.".into());
     }
     if seconds > MAX_CLIP_SECONDS + 0.001 {
-        return Err("Short-form clips are limited to 180 seconds.".into());
+        return Err("Reels are limited to 60 seconds.".into());
     }
     Ok(())
 }
