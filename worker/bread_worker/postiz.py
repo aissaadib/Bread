@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import mimetypes
-import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
