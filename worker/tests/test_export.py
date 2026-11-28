@@ -190,17 +190,20 @@ class RenderingTests(unittest.TestCase):
                crop_y: float = 0.5, captions_enabled: bool = False,
                transcript: list[dict] | None = None,
                cancelled: threading.Event | None = None,
-               on_progress=None) -> tuple[str, dict]:
+               on_progress=None, smart_reframe: bool = False) -> tuple[str, dict]:
         output = self.temp / name
         output.mkdir()
         info = media.inspect_media(str(source))
         progress = on_progress or (lambda _fraction: None)
-        destination = export.render_clip(
-            str(source), info, str(output), name, 1, start_ms, end_ms, aspect, mode,
-            crop_x, crop_y, 21, captions_enabled, transcript,
-            progress, cancelled or threading.Event(),
+        rendered = export.render_clip(
+            str(source), info, str(output), name, 1, start_ms, end_ms,
+            export.RenderOptions(
+                aspect=aspect, mode=mode, crop_x=crop_x, crop_y=crop_y,
+                captions=captions_enabled, smart_reframe=smart_reframe,
+            ),
+            transcript, progress, cancelled or threading.Event(),
         )
-        return destination, probe(Path(destination))
+        return rendered.path, probe(Path(rendered.path))
 
     def test_vertical_full_frame_render_has_expected_container_and_audio(self) -> None:
         destination, data = self.render(self.landscape, "vertical", "full_frame", "vertical-full")
@@ -286,8 +289,9 @@ class RenderingTests(unittest.TestCase):
         with self.assertRaises(export.ExportCancelled):
             export.render_clip(
                 str(self.long), info, str(output), "Cancel test", 1, 0, 10_000,
-                "vertical", "full_frame", 0.5, 0.5, 23, False, None,
-                progress, cancelled,
+                export.RenderOptions(aspect="vertical", mode="full_frame", crf=23,
+                                     captions=False, smart_reframe=False),
+                None, progress, cancelled,
             )
         self.assertEqual(list(output.glob("*.mp4")), [])
         self.assertEqual(list(output.glob(".*.mp4")), [])
@@ -328,8 +332,85 @@ class RenderingTests(unittest.TestCase):
                     stream.close()
         completed = next(event for event in events if event["type"] == "item_completed")
         self.assertTrue(Path(completed["outputPath"]).is_file())
+        self.assertEqual(Path(completed["outputPath"]).name, "clip_001.mp4")
         self.assertTrue(any(event["type"] == "batch_completed" for event in events))
         self.assertFalse(request_path.exists())
+
+    def test_worker_reports_one_failed_clip_and_keeps_the_others(self) -> None:
+        output = self.temp / "partial-failure"
+        output.mkdir()
+        request_path = self.temp / "request-partial.json"
+        request_path.write_text(json.dumps({
+            "batchId": "batch-partial-1",
+            "source": str(self.landscape),
+            "outputDir": str(output),
+            "aspect": "vertical",
+            "mode": "full_frame",
+            "cropX": 0.5, "cropY": 0.5, "crf": 22, "captions": False,
+            "transcript": [],
+            "items": [
+                {"id": "item-ok", "title": "Kept", "startMs": 0, "endMs": 1500},
+                # Starts at the end of the source, so no frame can be cut.
+                {"id": "item-bad", "title": "Past the end", "startMs": 4_000, "endMs": 4_100},
+            ],
+        }), encoding="utf-8")
+        # Keep the control pipe open: EOF on stdin means "the host closed",
+        # which the worker treats as a cancellation.
+        process = subprocess.Popen(
+            [sys.executable, str(ROOT / "worker" / "export_worker.py"), "--request", str(request_path)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", errors="replace",
+        )
+        events = []
+        try:
+            assert process.stdout is not None
+            for line in process.stdout:
+                event = json.loads(line)
+                events.append(event)
+                if event["type"] in ("batch_completed", "error"):
+                    break
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=15)
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+        completed = [event for event in events if event["type"] == "item_completed"]
+        failed = [event for event in events if event["type"] == "item_failed"]
+        batch = next(event for event in events if event["type"] == "batch_completed")
+        self.assertEqual([event["itemId"] for event in completed], ["item-ok"])
+        self.assertEqual([event["itemId"] for event in failed], ["item-bad"])
+        self.assertIn("1 second", failed[0]["message"])
+        self.assertEqual((batch["completed"], batch["failed"]), (1, 1))
+        self.assertTrue(Path(completed[0]["outputPath"]).is_file())
+
+    def test_clip_names_are_sequential_and_never_overwrite(self) -> None:
+        output = self.temp / "naming"
+        output.mkdir()
+        (output / "clip_001.mp4").write_bytes(b"existing clip")
+        info = media.inspect_media(str(self.landscape))
+        rendered = [
+            export.render_clip(
+                str(self.landscape), info, str(output), title, number, 0, 1200,
+                export.RenderOptions(aspect="vertical", mode="full_frame",
+                                     captions=False, smart_reframe=False),
+                None, lambda _fraction: None, threading.Event(),
+            ).path
+            for title, number in (("First", 1), ("Second", 2))
+        ]
+        self.assertEqual([Path(path).name for path in rendered], ["clip_002.mp4", "clip_003.mp4"])
+        self.assertEqual((output / "clip_001.mp4").read_bytes(), b"existing clip")
+
+    def test_worker_continues_an_existing_clip_sequence(self) -> None:
+        from export_worker import first_free_clip_number
+
+        folder = self.temp / "sequence"
+        folder.mkdir()
+        for name in ("clip_001.mp4", "clip_003.mp4", "notes.txt"):
+            (folder / name).write_text("x", encoding="utf-8")
+        self.assertEqual(first_free_clip_number(folder), 4)
+        self.assertEqual(first_free_clip_number(self.temp / "missing-folder"), 1)
 
 
 if __name__ == "__main__":

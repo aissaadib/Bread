@@ -16,7 +16,7 @@ import type {
 } from "./types";
 
 const MIN_CLIP_MS = 1_000;
-const MAX_CLIP_MS = 180_000;
+const MAX_CLIP_MS = 60_000;
 const PEAK_PADDING_MS = 300;
 
 const ASPECT_OPTIONS: Array<{ value: FramingAspect; label: string }> = [
@@ -131,7 +131,9 @@ export default function Studio({
   const [cropX, setCropX] = useState(0.5);
   const [cropY, setCropY] = useState(0.5);
   const [crf, setCrf] = useState(21);
-  const [captionsEnabled, setCaptionsEnabled] = useState(false);
+  const [captionsEnabled, setCaptionsEnabled] = useState(true);
+  const [captionPreset, setCaptionPreset] = useState<"bold" | "clean">("bold");
+  const [smartReframe, setSmartReframe] = useState(true);
   const [captionData, setCaptionData] = useState<CaptionData>({
     available: false,
     hasTranscript: false,
@@ -484,7 +486,7 @@ export default function Studio({
         return;
       }
       if (length > MAX_CLIP_MS) {
-        setExportError(`“${clip.title}” is longer than the 3 minute limit.`);
+        setExportError(`“${clip.title}” is longer than the 60 second Reel limit.`);
         return;
       }
       if (clip.peakMs < clip.startMs || clip.peakMs > clip.endMs) {
@@ -507,6 +509,9 @@ export default function Studio({
           cropX,
           cropY,
           captions: captionsEnabled,
+          captionStyle: captionPreset,
+          smartReframe,
+          maxDurationSeconds: 60,
           crf,
           outputDir,
           items: clips.map((clip) => ({
@@ -601,8 +606,8 @@ export default function Studio({
       ? captionTextAt(captionData.segments, playheadMs / 1_000)
       : "";
   const captionStyle = {
-    fontSize: `${Math.max(10, Math.round(previewHeight * 0.04))}px`,
-    bottom: `${Math.round(previewHeight * 0.085)}px`,
+    fontSize: `${Math.max(10, Math.round(previewHeight * 0.042))}px`,
+    bottom: `${Math.round(previewHeight * 0.2)}px`,
   };
   const bandLeft = (activeClip.startMs / durationMs) * 100;
   const bandWidth = (clipDuration / durationMs) * 100;
@@ -824,24 +829,6 @@ export default function Studio({
                 ? "The dimmed area is cropped away; the bright window is what the exported 9:16 video shows. Nothing is stretched."
                 : "Choose Fill screen to move the framing window. Preserve full keeps the entire gameplay frame."}
             </p>
-            {activeClip.aiFocusX != null && activeClip.aiFocusY != null && (
-              <div className="ai-focus">
-                <button
-                  className="ghost-button"
-                  type="button"
-                  disabled={!!activeBatchId}
-                  onClick={() => {
-                    setAspect("vertical");
-                    setMode("crop");
-                    setCropX(clamp(activeClip.aiFocusX ?? 0.5, 0, 1));
-                    setCropY(clamp(activeClip.aiFocusY ?? 0.5, 0, 1));
-                  }}
-                >
-                  Use AI framing · {Math.round((activeClip.aiFocusX ?? 0.5) * 100)}% / {Math.round((activeClip.aiFocusY ?? 0.5) * 100)}%
-                </button>
-                <span className="control-hint">The selected AI provider suggested this focus point. It is a suggestion, not tracking — adjust it freely.</span>
-              </div>
-            )}
           </div>
 
           <div className="control-block">
@@ -881,7 +868,34 @@ export default function Studio({
               onChange={(event) => changeEnd(Number(event.target.value))}
               aria-label="Clip end"
             />
-            <p className="control-hint">The detected peak stays inside the clip. Clips run from 1 second to 3 minutes.</p>
+            <p className="control-hint">The detected peak stays inside the clip. Reels are capped at 60 seconds.</p>
+          </div>
+
+          <div className={`control-block ${cropAvailable ? "" : "is-muted"}`}>
+            <div className="control-label">
+              <span>Smart reframe</span>
+              <span className={`status-chip ${smartReframe && cropAvailable ? "is-ready" : "is-off"}`}>
+                {smartReframe && cropAvailable ? "FACE TRACKING" : "CENTRE"}
+              </span>
+            </div>
+            <label className={`toggle-row ${cropAvailable ? "" : "is-disabled"}`}>
+              <input
+                type="checkbox"
+                checked={smartReframe && cropAvailable}
+                disabled={!cropAvailable || !!activeBatchId}
+                onChange={(event) => setSmartReframe(event.target.checked)}
+              />
+              <span>
+                <strong>Follow the visible face</strong>
+                <small>
+                  Samples the clip, tracks one subject and moves the crop with it. Falls back to
+                  centre framing, and says so on the export, when no face is found.
+                </small>
+              </span>
+            </label>
+            <p className="control-hint">
+              When enabled, the framing window below is only the fallback centre position.
+            </p>
           </div>
 
           <div className="control-block">
@@ -909,6 +923,30 @@ export default function Studio({
                 </small>
               </span>
             </label>
+            {captionsEnabled && (
+              <div className="caption-style-row">
+                <span>Caption style</span>
+                <div className="segmented">
+                  <button
+                    type="button"
+                    className={captionPreset === "bold" ? "selected" : ""}
+                    disabled={!!activeBatchId}
+                    onClick={() => setCaptionPreset("bold")}
+                  >
+                    Bold
+                  </button>
+                  <button
+                    type="button"
+                    className={captionPreset === "clean" ? "selected" : ""}
+                    disabled={!!activeBatchId}
+                    onClick={() => setCaptionPreset("clean")}
+                  >
+                    Boxed
+                  </button>
+                </div>
+              </div>
+            )}
+
           </div>
 
           <div className="control-block export-block">
@@ -963,8 +1001,9 @@ export default function Studio({
                 <div className="export-row-main">
                   <strong>{record.title}</strong>
                   <span className="export-meta">
-                    {ASPECT_LABELS[record.aspect]} · {MODE_LABELS[record.mode]} · {formatSeconds(record.endMs - record.startMs)}
-                    {record.captions ? " · captions" : ""}
+                    {ASPECT_LABELS[record.aspect]} · {MODE_LABELS[record.mode]} · {formatSeconds(record.finalDurationMs ?? record.endMs - record.startMs)}
+                    {record.framingMode ? ` · ${record.framingMode === "face" ? "face framing" : "centre framing"}` : ""}
+                    {record.captionsRendered ? " · captions burned in" : record.captions ? " · captions" : ""}
                   </span>
                   {record.outputPath && (
                     <span className="export-file" title={record.outputPath}>{record.outputPath.split(/[\\/]/).pop()}</span>

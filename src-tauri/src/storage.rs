@@ -11,9 +11,13 @@ const SHORTFORM_EXPORT_SCHEMA: &str = include_str!("../migrations/003_shortform_
 const AI_ANALYSIS_SCHEMA: &str = include_str!("../migrations/004_ai_analysis.sql");
 const AI_PROVIDERS_SCHEMA: &str = include_str!("../migrations/005_ai_providers.sql");
 const URL_IMPORT_SCHEMA: &str = include_str!("../migrations/006_url_import_publications.sql");
+const CLIPSAI_ANALYSIS_SCHEMA: &str = include_str!("../migrations/007_clipsai_analysis.sql");
+const AUTO_CLIPS_SCHEMA: &str = include_str!("../migrations/008_auto_clips.sql");
+const YOUTUBE_SCHEMA: &str = include_str!("../migrations/009_youtube.sql");
+const REEL_RENDER_SCHEMA: &str = include_str!("../migrations/010_reel_render.sql");
 
 pub(crate) struct Database {
-    connection: Connection,
+    pub(crate) connection: Connection,
 }
 
 #[derive(Clone, Serialize)]
@@ -28,13 +32,9 @@ pub struct HistoryEntry {
     pub created_at: String,
     pub error_message: Option<String>,
     pub notices: Vec<String>,
-    pub ai_status: String,
-    pub ai_error: Option<String>,
-    pub ai_model: Option<String>,
-    pub ai_windows: u32,
-    pub ai_message: Option<String>,
-    pub ai_provider: Option<String>,
-    pub ai_input_mode: Option<String>,
+    pub analysis_engine: String,
+    pub analysis_model: Option<String>,
+    pub transcript_segments: u32,
     pub candidates: Vec<HistoryCandidate>,
 }
 
@@ -52,18 +52,23 @@ pub struct HistoryCandidate {
     pub title_source: String,
     pub clip_path: Option<String>,
     pub origin: String,
-    pub ai_title: Option<String>,
-    pub ai_event_type: Option<String>,
-    pub ai_reason: Option<String>,
-    pub ai_score: Option<u8>,
-    pub ai_peak_ms: Option<u64>,
-    pub ai_focus_x: Option<f64>,
-    pub ai_focus_y: Option<f64>,
-    pub combined_score: Option<u8>,
-    pub ai_provider: Option<String>,
-    pub ai_model: Option<String>,
-    pub ai_is_highlight: Option<bool>,
     pub boundary_source: Option<String>,
+    pub segment_text: Option<String>,
+    pub sentence_count: u32,
+    pub speech_coverage: Option<f64>,
+}
+
+/// Everything the analysis panel needs to show a stored transcript.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisDetail {
+    pub job_id: String,
+    pub engine: String,
+    pub model: Option<String>,
+    pub status: String,
+    pub transcript: Vec<Value>,
+    pub segmentation: Value,
+    pub stats: Value,
 }
 
 /// Where a registered source recording came from, when it was imported by URL.
@@ -136,6 +141,23 @@ pub struct ExportRecord {
     pub error_message: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub framing_mode: Option<String>,
+    pub framing_faces: u32,
+    pub captions_rendered: bool,
+    pub final_duration_ms: Option<u64>,
+    pub render_summary: Value,
+    pub smart_reframe: bool,
+    pub caption_style: String,
+}
+
+/// What the renderer actually produced, as reported by the export worker.
+#[derive(Clone)]
+pub struct ExportRenderDetails {
+    pub framing_mode: String,
+    pub framing_faces: u32,
+    pub captions_rendered: bool,
+    pub final_duration_ms: Option<u64>,
+    pub summary: Value,
 }
 
 #[derive(Clone)]
@@ -198,14 +220,46 @@ impl Database {
             connection.execute_batch(URL_IMPORT_SCHEMA).map_err(db_error)?;
             version = 6;
         }
-        if version > 6 {
+        if version == 6 {
+            connection.execute_batch(CLIPSAI_ANALYSIS_SCHEMA).map_err(db_error)?;
+            version = 7;
+        }
+        if version == 7 {
+            connection.execute_batch(AUTO_CLIPS_SCHEMA).map_err(db_error)?;
+            version = 8;
+        }
+        if version == 8 {
+            connection.execute_batch(YOUTUBE_SCHEMA).map_err(db_error)?;
+            version = 9;
+        }
+        if version == 9 {
+            connection.execute_batch(REEL_RENDER_SCHEMA).map_err(db_error)?;
+            version = 10;
+        }
+        if version > 10 {
             return Err(format!("Database version {version} is newer than this Bread build."));
         }
         connection.execute(
             "UPDATE jobs SET status='failed', stage='interrupted', error_code='app_closed', error_message='The previous analysis stopped before it finished.', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE status IN ('queued','running','cancelling')",
             [],
         ).map_err(db_error)?;
-        Ok(Self { connection })
+        // No worker survives the desktop host, so an automatic job or clip that
+        // was still in flight is left interrupted and retryable, never reported
+        // as complete and never treated as a finished file.
+        connection.execute(
+            "UPDATE auto_jobs SET status='interrupted', stage='interrupted', message='Bread closed before this job finished.', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE status IN ('queued','running','cancelling')",
+            [],
+        ).map_err(db_error)?;
+        connection.execute(
+            "UPDATE clip_exports SET status='failed', stage='failed', error_message='Bread closed before this clip finished. Retry it to render it again.', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE status IN ('queued','waiting','preparing','rendering','finalizing','cancelling')",
+            [],
+        ).map_err(db_error)?;
+        // An upload cannot be running while the desktop host is starting. Its
+        // resumable session URL and byte offset are kept, so Retry continues the
+        // same remote upload instead of creating a second video.
+        let mut database = Self { connection };
+        database.fail_unfinished_youtube_uploads()?;
+        Ok(database)
     }
 
     pub(crate) fn register_source(&mut self, media: &MediaInfo) -> Result<i64, String> {
@@ -233,6 +287,14 @@ impl Database {
             .optional().map_err(db_error)
     }
 
+    pub(crate) fn source_path_by_id(&self, source_id: i64) -> Result<Option<String>, String> {
+        self.connection.query_row(
+            "SELECT path FROM sources WHERE id=?1",
+            [source_id],
+            |row| row.get(0),
+        ).optional().map_err(db_error)
+    }
+
     pub(crate) fn source_duration_seconds(&self, source_id: i64) -> Result<f64, String> {
         self.connection.query_row(
             "SELECT duration_ms FROM sources WHERE id=?1",
@@ -247,7 +309,8 @@ impl Database {
             .and_then(|config| config.get("analysis_version").and_then(|value| value.as_str()).map(str::to_owned))
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
         self.connection.execute(
-            "INSERT INTO jobs(id,source_id,status,stage,progress,analysis_version,config_json) VALUES(?1,?2,'queued','queued',0,?4,?3)",
+            "INSERT INTO jobs(id,source_id,status,stage,progress,analysis_version,config_json,analysis_engine) \
+             VALUES(?1,?2,'queued','queued',0,?4,?3,'clipsai')",
             params![id, source_id, config_json, analysis_version],
         ).map_err(db_error)?;
         Ok(())
@@ -280,7 +343,8 @@ impl Database {
                 let signals = candidate.get("signals").cloned().unwrap_or(Value::Array(Vec::new()));
                 let evidence = candidate.get("evidence").cloned().unwrap_or(Value::Array(Vec::new()));
                 self.connection.execute(
-                    "INSERT OR REPLACE INTO candidates(job_id,start_ms,peak_ms,end_ms,score,signals_json,evidence_json,explanation,title,title_source,clip_path,origin,boundary_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                    "INSERT OR REPLACE INTO candidates(job_id,start_ms,peak_ms,end_ms,score,signals_json,evidence_json,explanation,title,title_source,clip_path,origin,boundary_source,segment_text,sentence_count,speech_coverage) \
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                     params![id,
                         candidate.get("start_ms").and_then(Value::as_i64).unwrap_or(0),
                         candidate.get("peak_ms").and_then(Value::as_i64).unwrap_or(0),
@@ -292,7 +356,10 @@ impl Database {
                         candidate.get("title_source").and_then(Value::as_str).unwrap_or("evidence_fallback"),
                         candidate.get("clip_path").and_then(Value::as_str),
                         candidate.get("origin").and_then(Value::as_str).unwrap_or("local"),
-                        candidate.get("boundary_source").and_then(Value::as_str)],
+                        candidate.get("boundary_source").and_then(Value::as_str),
+                        candidate.get("segment_text").and_then(Value::as_str),
+                        candidate.get("sentence_count").and_then(Value::as_u64).unwrap_or(0) as i64,
+                        candidate.get("speech_coverage").and_then(Value::as_f64)],
                 ).map_err(db_error)?;
             }
             "stage" | "progress" => {
@@ -304,9 +371,17 @@ impl Database {
             "complete" => {
                 let notices = event.get("notices").cloned().unwrap_or(Value::Array(Vec::new())).to_string();
                 let transcript = event.get("transcript").cloned().unwrap_or(Value::Array(Vec::new())).to_string();
+                let segmentation = event.get("segmentation").cloned().unwrap_or(Value::Array(Vec::new())).to_string();
+                let stats = event.get("stats").cloned().unwrap_or(Value::Object(Default::default()));
+                let engine = stats.get("engine").and_then(Value::as_str).unwrap_or("clipsai");
+                let model = stats.get("model").and_then(Value::as_str);
+                let meta = stats.to_string();
                 self.connection.execute(
-                    "UPDATE jobs SET status='completed',stage='completed',progress=100,notices_json=?2,transcript_json=?3,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
-                    params![id, notices, transcript],
+                    "UPDATE jobs SET status='completed',stage='completed',progress=100,notices_json=?2,\
+                     transcript_json=?3,segmentation_json=?4,analysis_meta_json=?5,\
+                     analysis_engine=?6,analysis_model=?7,\
+                     updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+                    params![id, notices, transcript, segmentation, meta, engine, model],
                 ).map_err(db_error)?;
             }
             "cancelled" => {
@@ -328,21 +403,22 @@ impl Database {
 
     pub(crate) fn history(&self) -> Result<Vec<HistoryEntry>, String> {
         let mut statement = self.connection.prepare(
-            "SELECT j.id,s.name,s.path,j.status,j.stage,j.progress,j.created_at,j.error_message,j.notices_json,\
-             j.ai_status,j.ai_error,j.ai_model,j.ai_windows,j.ai_message,\
-             j.ai_provider,j.ai_input_mode \
-             FROM jobs j JOIN sources s ON s.id=j.source_id ORDER BY j.created_at DESC LIMIT 50",
+            "SELECT j.id,s.name,s.path,j.status,j.stage,j.progress,j.created_at,j.error_message,j.notices_json, j.analysis_engine,j.analysis_model,j.transcript_json FROM jobs j JOIN sources s ON s.id=j.source_id ORDER BY j.created_at DESC LIMIT 50",
         ).map_err(db_error)?;
         let entries = statement.query_map([], |row| {
             let notices_json: String = row.get(8)?;
             let notices = serde_json::from_str(&notices_json).unwrap_or_default();
+            let transcript_json: String = row.get(11)?;
+            let transcript_segments = serde_json::from_str::<Value>(&transcript_json)
+                .ok()
+                .and_then(|value| value.as_array().map(|items| items.len()))
+                .unwrap_or(0) as u32;
             Ok(HistoryEntry {
                 id: row.get(0)?, source_name: row.get(1)?, path: row.get(2)?, status: row.get(3)?,
                 stage: row.get(4)?, progress: row.get::<_, i64>(5)?.clamp(0, 100) as u8,
                 created_at: row.get(6)?, error_message: row.get(7)?, notices,
-                ai_status: row.get(9)?, ai_error: row.get(10)?, ai_model: row.get(11)?,
-                ai_windows: row.get::<_, i64>(12)?.max(0) as u32, ai_message: row.get(13)?,
-                ai_provider: row.get(14)?, ai_input_mode: row.get(15)?,
+                analysis_engine: row.get(9)?, analysis_model: row.get(10)?,
+                transcript_segments,
                 candidates: Vec::new(),
             })
         }).map_err(db_error)?;
@@ -357,10 +433,7 @@ impl Database {
 
     pub(crate) fn candidates(&self, job_id: &str) -> Result<Vec<HistoryCandidate>, String> {
         let mut statement = self.connection.prepare(
-            "SELECT id,start_ms,peak_ms,end_ms,score,signals_json,explanation,title,title_source,clip_path,\
-             origin,ai_title,ai_event_type,ai_reason,ai_score,ai_peak_ms,ai_focus_x,ai_focus_y,combined_score,\
-             ai_provider,ai_model,ai_is_highlight,boundary_source \
-             FROM candidates WHERE job_id=?1 ORDER BY start_ms",
+            "SELECT id,start_ms,peak_ms,end_ms,score,signals_json,explanation,title,title_source,clip_path,origin,boundary_source,segment_text,sentence_count,speech_coverage FROM candidates WHERE job_id=?1 ORDER BY start_ms",
         ).map_err(db_error)?;
         let rows = statement.query_map([job_id], |row| {
             let raw_signals: String = row.get(5)?;
@@ -371,21 +444,16 @@ impl Database {
                 peak_ms: row.get::<_, i64>(2)?.max(0) as u64,
                 end_ms: row.get::<_, i64>(3)?.max(0) as u64,
                 score: row.get::<_, i64>(4)?.clamp(0, 100) as u8,
-                signals, explanation: row.get(6)?, title: row.get(7)?,
-                title_source: row.get(8)?, clip_path: row.get(9)?,
+                signals,
+                explanation: row.get(6)?,
+                title: row.get(7)?,
+                title_source: row.get(8)?,
+                clip_path: row.get(9)?,
                 origin: row.get(10)?,
-                ai_title: row.get(11)?,
-                ai_event_type: row.get(12)?,
-                ai_reason: row.get(13)?,
-                ai_score: row.get::<_, Option<i64>>(14)?.map(|value| value.clamp(0, 100) as u8),
-                ai_peak_ms: row.get::<_, Option<i64>>(15)?.map(|value| value.max(0) as u64),
-                ai_focus_x: row.get(16)?,
-                ai_focus_y: row.get(17)?,
-                combined_score: row.get::<_, Option<i64>>(18)?.map(|value| value.clamp(0, 100) as u8),
-                ai_provider: row.get(19)?,
-                ai_model: row.get(20)?,
-                ai_is_highlight: row.get::<_, Option<i64>>(21)?.map(|value| value != 0),
-                boundary_source: row.get(22)?,
+                boundary_source: row.get(11)?,
+                segment_text: row.get(12)?,
+                sentence_count: row.get::<_, i64>(13)?.max(0) as u32,
+                speech_coverage: row.get(14)?,
             })
         }).map_err(db_error)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
@@ -489,185 +557,28 @@ impl Database {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn set_job_ai_status(&mut self, job_id: &str, status: &str,
-                                    message: Option<&str>, model: Option<&str>,
-                                    windows: Option<i64>, provider: Option<&str>,
-                                    input_mode: Option<&str>) -> Result<(), String> {
-        self.connection.execute(
-            "UPDATE jobs SET ai_status=?2, ai_message=COALESCE(?3, ai_message),\
-             ai_model=COALESCE(?4, ai_model), ai_windows=COALESCE(?5, ai_windows),\
-             ai_provider=COALESCE(?6, ai_provider),\
-             ai_input_mode=COALESCE(?7, ai_input_mode),\
-             ai_error=CASE WHEN ?2 IN ('failed','rate_limited') THEN ?3 ELSE NULL END,\
-             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
-            params![job_id, status, message, model, windows, provider, input_mode],
-        ).map_err(db_error)?;
-        Ok(())
-    }
-
-    /// Persist a rejected window so the failure can be explained later, without
-    /// ever turning it into a candidate.
-    pub(crate) fn record_ai_failure(&mut self, job_id: &str, item: &Value) -> Result<(), String> {
-        let window_start = item.get("windowStartMs").and_then(Value::as_i64).unwrap_or(0).max(0);
-        let window_end = item.get("windowEndMs").and_then(Value::as_i64).unwrap_or(0)
-            .max(window_start + 1);
-        let code = item.get("code").and_then(Value::as_str).unwrap_or("provider_error");
-        let message = item.get("message").and_then(Value::as_str).unwrap_or("");
-        self.connection.execute(
-            "INSERT INTO ai_assessments(job_id,candidate_id,window_start_ms,window_end_ms,\
-             is_highlight,event_type,interest_score,reason,origin,model,provider,input_mode,\
-             error_code,error_message) VALUES(?1,?2,?3,?4,0,'none',0,'',?5,?6,?7,?8,?9,?10)",
-            params![job_id,
-                    item.get("candidateId").and_then(Value::as_i64),
-                    window_start, window_end,
-                    item.get("origin").and_then(Value::as_str).unwrap_or("candidate"),
-                    item.get("model").and_then(Value::as_str).unwrap_or(""),
-                    item.get("provider").and_then(Value::as_str).unwrap_or(""),
-                    item.get("inputMode").and_then(Value::as_str).unwrap_or(""),
-                    code, message.chars().take(400).collect::<String>()],
-        ).map_err(db_error)?;
-        Ok(())
-    }
-
-    /// Merge one validated cloud assessment with the existing local evidence.
-    /// Local columns are never overwritten; AI evidence gets its own columns.
-    pub(crate) fn apply_ai_item(&mut self, job_id: &str, item: &Value) -> Result<(), String> {
-        if item.get("rejected").and_then(Value::as_bool).unwrap_or(false) {
-            return Ok(());
-        }
-        let is_highlight = item.get("isHighlight").and_then(Value::as_bool).unwrap_or(false);
-        let window_start = item.get("windowStartMs").and_then(Value::as_i64).unwrap_or(0).max(0);
-        let window_end = item.get("windowEndMs").and_then(Value::as_i64).unwrap_or(0).max(window_start + 1);
-        let interest = item.get("interestScore").and_then(Value::as_i64).unwrap_or(0).clamp(0, 100);
-        let combined = item.get("combinedScore").and_then(Value::as_i64).unwrap_or(0).clamp(0, 100);
-        let event_type = item.get("eventType").and_then(Value::as_str).unwrap_or("other");
-        let reason = item.get("reason").and_then(Value::as_str).unwrap_or("");
-        let model = item.get("model").and_then(Value::as_str).unwrap_or("");
-        let provider = item.get("provider").and_then(Value::as_str).unwrap_or("");
-        let input_mode = item.get("inputMode").and_then(Value::as_str).unwrap_or("");
-        let ai_title = item.get("aiTitle").and_then(Value::as_str);
-        let focus_x = item.get("focusX").and_then(Value::as_f64);
-        let focus_y = item.get("focusY").and_then(Value::as_f64);
-        let mostly_menu = item.get("mostlyMenu").and_then(Value::as_bool);
-        let ai_peak = item.get("peakMs").and_then(Value::as_i64).map(|value| value.clamp(window_start, window_end));
-        let peak_offset = item.get("peakOffsetSeconds").and_then(Value::as_f64)
-            .or_else(|| ai_peak.map(|peak| (peak - window_start) as f64 / 1000.0));
-        let candidate_id = item.get("candidateId").and_then(Value::as_i64);
-        // The model proposes a clip; Bread bounds it to the reviewed window and
-        // the recording before it can become a candidate.
-        let clip_start = item.get("clipStartMs").and_then(Value::as_i64)
-            .map(|value| value.clamp(window_start, window_end));
-        let clip_end = item.get("clipEndMs").and_then(Value::as_i64)
-            .map(|value| value.clamp(window_start, window_end));
-        let clip_allowed = item.get("clipAllowed").and_then(Value::as_bool).unwrap_or(true);
-        let local = item.get("local").and_then(Value::as_bool).unwrap_or(false);
-
-        // Prefer the candidate the host named; otherwise match the model's peak
-        // to a known candidate so an existing highlight is annotated, not doubled.
-        let target = match candidate_id {
-            Some(id) => self.connection.query_row(
-                "SELECT id FROM candidates WHERE id=?1 AND job_id=?2", params![id, job_id],
-                |row| row.get::<_, i64>(0),
-            ).optional().map_err(db_error)?,
-            None => None,
-        };
-        let target = match (target, ai_peak) {
-            (Some(id), _) => Some(id),
-            (None, Some(peak)) => self.connection.query_row(
-                "SELECT id FROM candidates WHERE job_id=?1 AND peak_ms BETWEEN ?2 AND ?3 ORDER BY ABS(peak_ms-?4) LIMIT 1",
-                params![job_id, peak - 2000, peak + 2000, peak],
-                |row| row.get::<_, i64>(0),
-            ).optional().map_err(db_error)?,
-            (None, None) => None,
-        };
-
-        if let Some(id) = target {
-            self.connection.execute(
-                "UPDATE candidates SET ai_title=?2, ai_event_type=?3, ai_reason=?4, ai_score=?5,\
-                 ai_peak_ms=?6, ai_focus_x=?7, ai_focus_y=?8, combined_score=?9,\
-                 ai_provider=?10, ai_model=?11, ai_is_highlight=?12 WHERE id=?1",
-                params![id, ai_title, event_type, reason, interest, ai_peak,
-                        focus_x, focus_y, combined, provider, model,
-                        if is_highlight { 1 } else { 0 }],
-            ).map_err(db_error)?;
-        } else if is_highlight && clip_allowed {
-            if let Some(peak) = ai_peak {
-                let start = clip_start.unwrap_or(window_start).min(peak).max(0);
-                let end = clip_end.unwrap_or(window_end).max(peak);
-                let source = if local { "ai_local" } else { "ai_cloud" };
-                let explanation = if reason.trim().is_empty() {
-                    format!("{provider} found a {event_type} moment")
-                } else {
-                    format!("{provider}: {reason}")
-                };
-                // Deterministic de-duplication: a new AI clip that substantially
-                // overlaps one already stored updates that row instead of adding
-                // a second copy. Retrying a job therefore cannot duplicate it.
-                let existing: Option<(i64, i64)> = self.connection.query_row(
-                    "SELECT id, COALESCE(combined_score,0) FROM candidates \
-                     WHERE job_id=?1 AND start_ms<?3 AND end_ms>?2 \
-                     ORDER BY ABS(peak_ms-?4), id LIMIT 1",
-                    params![job_id, start, end, peak],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                ).optional().map_err(db_error)?;
-                match existing {
-                    Some((id, previous_score)) => {
-                        if combined >= previous_score {
-                            self.connection.execute(
-                                "UPDATE candidates SET start_ms=?2, peak_ms=?3, end_ms=?4,\
-                                 score=MAX(score,?5), explanation=?6, title=?7, title_source=?8,\
-                                 origin='ai', ai_title=?7, ai_event_type=?9, ai_reason=?10,\
-                                 ai_score=?11, ai_peak_ms=?3, ai_focus_x=?12, ai_focus_y=?13,\
-                                 combined_score=?5, ai_provider=?14, ai_model=?15,\
-                                 ai_is_highlight=1 WHERE id=?1",
-                                params![id, start, peak, end, combined, explanation,
-                                        ai_title.unwrap_or("AI highlight"), source, event_type,
-                                        reason, interest, focus_x, focus_y, provider, model],
-                            ).map_err(db_error)?;
-                        }
-                    }
-                    None => {
-                        let signals = serde_json::json!(["ai_semantic"]).to_string();
-                        let evidence = serde_json::json!([]).to_string();
-                        let title = ai_title
-                            .filter(|value| !value.trim().is_empty())
-                            .unwrap_or("AI highlight");
-                        self.connection.execute(
-                            "INSERT INTO candidates(job_id,start_ms,peak_ms,end_ms,score,signals_json,\
-                             evidence_json,explanation,title,title_source,clip_path,origin,ai_title,\
-                             ai_event_type,ai_reason,ai_score,ai_peak_ms,ai_focus_x,ai_focus_y,combined_score,\
-                             ai_provider,ai_model,ai_is_highlight)\
-                             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL,'ai',?9,?11,?12,?13,?14,?15,?16,?17,?18,?19,1)\
-                             ON CONFLICT(job_id,peak_ms) DO UPDATE SET ai_title=excluded.ai_title,\
-                             ai_event_type=excluded.ai_event_type, ai_reason=excluded.ai_reason,\
-                             ai_score=excluded.ai_score, ai_peak_ms=excluded.ai_peak_ms,\
-                             ai_focus_x=excluded.ai_focus_x, ai_focus_y=excluded.ai_focus_y,\
-                             combined_score=excluded.combined_score, ai_provider=excluded.ai_provider,\
-                             ai_model=excluded.ai_model, ai_is_highlight=1",
-                            params![job_id, start, peak, end, combined, signals, evidence,
-                                    explanation, title, source, event_type, reason, interest,
-                                    ai_peak, focus_x, focus_y, combined, provider, model],
-                        ).map_err(db_error)?;
-                    }
-                }
-            }
-        }
-
-        self.connection.execute(
-            "INSERT INTO ai_assessments(job_id,candidate_id,window_start_ms,window_end_ms,\
-             is_highlight,event_type,interest_score,peak_ms,reason,mostly_menu,\
-             focus_x,focus_y,combined_score,origin,model,provider,input_mode,\
-             peak_offset_seconds)\
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
-            params![job_id, target.or(candidate_id), window_start, window_end,
-                    if is_highlight { 1 } else { 0 }, event_type, interest, ai_peak, reason,
-                    mostly_menu.map(|value| if value { 1 } else { 0 }),
-                    focus_x, focus_y, combined,
-                    item.get("origin").and_then(Value::as_str).unwrap_or("candidate"), model,
-                    provider, input_mode, peak_offset],
-        ).map_err(db_error)?;
-        Ok(())
+    /// Engine, transcript and segmentation stored for one analysis job.
+    pub(crate) fn analysis_detail(&self, job_id: &str) -> Result<Option<AnalysisDetail>, String> {
+        self.connection.query_row(
+            "SELECT j.id,j.analysis_engine,j.analysis_model,j.status,j.transcript_json,j.segmentation_json,j.analysis_meta_json FROM jobs j WHERE j.id=?1",
+            [job_id],
+            |row| {
+                let transcript_json: String = row.get(4)?;
+                let segmentation_json: String = row.get(5)?;
+                let meta_json: String = row.get(6)?;
+                Ok(AnalysisDetail {
+                    job_id: row.get(0)?,
+                    engine: row.get(1)?,
+                    model: row.get(2)?,
+                    status: row.get(3)?,
+                    transcript: serde_json::from_str(&transcript_json).unwrap_or_default(),
+                    segmentation: serde_json::from_str(&segmentation_json)
+                        .unwrap_or(Value::Array(Vec::new())),
+                    stats: serde_json::from_str(&meta_json)
+                        .unwrap_or(Value::Object(Default::default())),
+                })
+            },
+        ).optional().map_err(db_error)
     }
 
     pub(crate) fn job_source(&self, job_id: &str) -> Result<Option<JobSource>, String> {
@@ -727,16 +638,18 @@ impl Database {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_exports(&mut self, batch_id: &str, job_id: &str, source_path: &str,
                                  aspect: &str, mode: &str, crop_x: f64, crop_y: f64,
-                                 captions: bool, crf: u8, rows: &[NewExportRow]) -> Result<(), String> {
+                                 captions: bool, crf: u8, caption_style: &str,
+                                 smart_reframe: bool, rows: &[NewExportRow]) -> Result<(), String> {
         let transaction = self.connection.transaction().map_err(db_error)?;
         for row in rows {
             transaction.execute(
                 "INSERT INTO clip_exports(id,batch_id,job_id,candidate_id,source_path,title,start_ms,end_ms,peak_ms,\
-                 aspect,mode,crop_x,crop_y,captions,crf,status,stage) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'queued','waiting')",
+                 aspect,mode,crop_x,crop_y,captions,crf,status,stage,smart_reframe,caption_style) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'queued','waiting',?16,?17)",
                 params![row.id, batch_id, job_id, row.candidate_id, source_path, row.title,
                         row.start_ms as i64, row.end_ms as i64, row.peak_ms as i64,
-                        aspect, mode, crop_x, crop_y, if captions { 1 } else { 0 }, crf as i64],
+                        aspect, mode, crop_x, crop_y, if captions { 1 } else { 0 }, crf as i64,
+                        if smart_reframe { 1 } else { 0 }, caption_style],
             ).map_err(db_error)?;
         }
         transaction.commit().map_err(db_error)
@@ -746,7 +659,9 @@ impl Database {
         let mut statement = self.connection.prepare(
             "SELECT id,batch_id,job_id,candidate_id,source_path,title,start_ms,end_ms,peak_ms,\
              aspect,mode,crop_x,crop_y,captions,crf,output_path,status,stage,progress,error_message,\
-             created_at,updated_at FROM clip_exports WHERE batch_id=?1 ORDER BY created_at,rowid",
+             created_at,updated_at,framing_mode,framing_faces,captions_rendered,final_duration_ms,\
+             render_summary_json,smart_reframe,caption_style FROM clip_exports \
+             WHERE batch_id=?1 ORDER BY created_at,rowid",
         ).map_err(db_error)?;
         let rows = statement.query_map([batch_id], export_from_row).map_err(db_error)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
@@ -756,7 +671,8 @@ impl Database {
         let mut statement = self.connection.prepare(
             "SELECT id,batch_id,job_id,candidate_id,source_path,title,start_ms,end_ms,peak_ms,\
              aspect,mode,crop_x,crop_y,captions,crf,output_path,status,stage,progress,error_message,\
-             created_at,updated_at FROM clip_exports \
+             created_at,updated_at,framing_mode,framing_faces,captions_rendered,final_duration_ms,\
+             render_summary_json,smart_reframe,caption_style FROM clip_exports \
              WHERE (?1 IS NULL OR job_id=?1) ORDER BY created_at DESC,rowid DESC LIMIT ?2",
         ).map_err(db_error)?;
         let rows = statement.query_map(params![job_id, limit.clamp(1, 200) as i64], export_from_row)
@@ -768,7 +684,8 @@ impl Database {
         self.connection.query_row(
             "SELECT id,batch_id,job_id,candidate_id,source_path,title,start_ms,end_ms,peak_ms,\
              aspect,mode,crop_x,crop_y,captions,crf,output_path,status,stage,progress,error_message,\
-             created_at,updated_at FROM clip_exports WHERE id=?1",
+             created_at,updated_at,framing_mode,framing_faces,captions_rendered,final_duration_ms,\
+             render_summary_json,smart_reframe,caption_style FROM clip_exports WHERE id=?1",
             [id], export_from_row,
         ).optional().map_err(db_error)
     }
@@ -805,11 +722,18 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) fn complete_export(&mut self, id: &str, output_path: &str) -> Result<(), String> {
+    pub(crate) fn complete_export(&mut self, id: &str, output_path: &str,
+                                  details: &ExportRenderDetails) -> Result<(), String> {
         self.connection.execute(
             "UPDATE clip_exports SET output_path=?2,status='completed',stage='completed',progress=100,\
-             error_message=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
-            params![id, output_path],
+             framing_mode=?3,framing_faces=?4,captions_rendered=?5,final_duration_ms=?6,\
+             render_summary_json=?7,error_message=NULL,\
+             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+            params![id, output_path, details.framing_mode,
+                    details.framing_faces as i64,
+                    if details.captions_rendered { 1 } else { 0 },
+                    details.final_duration_ms.map(|value| value as i64),
+                    serde_json::to_string(&details.summary).unwrap_or_else(|_| "{}".to_string())],
         ).map_err(db_error)?;
         Ok(())
     }
@@ -871,6 +795,68 @@ impl Database {
         ).map_err(db_error)?;
         Ok(())
     }
+
+    pub(crate) fn auto_job_start(&mut self, id: &str, url: &str) -> Result<(), String> {
+        self.connection.execute(
+            "INSERT INTO auto_jobs(id,url,status,stage,progress) VALUES(?1,?2,'running','validating',0)",
+            params![id, url],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn auto_job_title(&mut self, id: &str, canonical_url: &str, title: &str) -> Result<(), String> {
+        self.connection.execute(
+            "UPDATE auto_jobs SET canonical_url=?2,title=?3,\
+             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+            params![id, canonical_url, title],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn auto_job_stage(&mut self, id: &str, stage: &str, progress: u8, message: &str) -> Result<(), String> {
+        self.connection.execute(
+            "UPDATE auto_jobs SET status='running',stage=?2,progress=MAX(progress,?3),message=?4,\
+             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+            params![id, stage, progress.min(100) as i64, message],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn auto_job_source(&mut self, id: &str, source_id: i64, analysis_job_id: &str,
+                                  output_dir: &str) -> Result<(), String> {
+        self.connection.execute(
+            "UPDATE auto_jobs SET source_id=?2,analysis_job_id=?3,output_dir=?4,\
+             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+            params![id, source_id, analysis_job_id, output_dir],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn auto_job_batch(&mut self, id: &str, batch_id: &str) -> Result<(), String> {
+        self.connection.execute(
+            "UPDATE auto_jobs SET export_batch_id=?2,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+            params![id, batch_id],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn auto_job_finish(&mut self, id: &str, status: &str, message: &str,
+                                  error: Option<&str>) -> Result<(), String> {
+        self.connection.execute(
+            "UPDATE auto_jobs SET status=?2,stage=?2,progress=CASE WHEN ?2='completed' THEN 100 ELSE progress END,\
+             message=?3,error_message=?4,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+            params![id, status, message, error],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn auto_output_dir(&self, id: &str) -> Result<Option<String>, String> {
+        self.connection.query_row(
+            "SELECT output_dir FROM auto_jobs WHERE id=?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0),
+        ).optional().map_err(db_error).map(|value| value.flatten())
+    }
 }
 
 fn export_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExportRecord> {
@@ -897,6 +883,16 @@ fn export_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExportRecord> {
         error_message: row.get(19)?,
         created_at: row.get(20)?,
         updated_at: row.get(21)?,
+        framing_mode: row.get(22)?,
+        framing_faces: row.get::<_, i64>(23)?.max(0) as u32,
+        captions_rendered: row.get::<_, i64>(24)? != 0,
+        final_duration_ms: row.get::<_, Option<i64>>(25)?.map(|value| value.max(0) as u64),
+        render_summary: row.get::<_, String>(26)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or(Value::Null),
+        smart_reframe: row.get::<_, i64>(27)? != 0,
+        caption_style: row.get(28)?,
     })
 }
 

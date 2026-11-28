@@ -17,6 +17,20 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 
+def first_free_clip_number(folder: Path) -> int:
+    """Continue the folder's `clip_NNN.mp4` sequence instead of overwriting it.
+
+    Two videos with the same title share one folder, so a later batch must add
+    new files rather than replace the earlier clips.
+    """
+    highest = 0
+    for path in folder.glob("clip_*.mp4"):
+        _, _, suffix = path.stem.partition("_")
+        if suffix.isdigit():
+            highest = max(highest, int(suffix))
+    return highest + 1
+
+
 def send(event_type: str, **data) -> None:
     message = {"type": event_type, **data}
     # ASCII escapes keep the protocol encoding-independent on Windows.
@@ -65,22 +79,32 @@ def main() -> int:
     # Fill-screen cropping is the default presentation for short-form presets;
     # the blurred cover is only used when the caller explicitly asks for it.
     mode = str(request.get("mode", "crop"))
-    crop_x = float(request.get("cropX", 0.5))
-    crop_y = float(request.get("cropY", 0.5))
-    crf = int(request.get("crf", 21))
-    captions_enabled = bool(request.get("captions", False))
+    options = export.RenderOptions(
+        aspect=aspect,
+        mode=mode,
+        crop_x=float(request.get("cropX", 0.5)),
+        crop_y=float(request.get("cropY", 0.5)),
+        crf=int(request.get("crf", 21)),
+        # Automatic Reels ship with burned-in captions and Smart Reframe on.
+        captions=bool(request.get("captions", True)),
+        caption_style=str(request.get("captionStyle", "bold")),
+        smart_reframe=bool(request.get("smartReframe", True)),
+        max_duration_seconds=float(request.get("maxDurationSeconds", export.MAX_REEL_SECONDS)),
+        reels_config=request.get("reels") or {},
+    )
     transcript = request.get("transcript") or []
     source = str(request.get("source", ""))
     output_dir = str(request.get("outputDir", ""))
 
     try:
-        framing.compute_layout(1920, 1080, aspect, mode, crop_x, crop_y)
+        framing.compute_layout(1920, 1080, aspect, mode, options.crop_x, options.crop_y)
         info = media.inspect_media(source)
         Path(output_dir).mkdir(parents=True, exist_ok=True)
     except (ValueError, OSError, media.MediaError) as exc:
         send("error", message=str(exc), batchId=batch_id)
         return 1
 
+    first_number = first_free_clip_number(Path(output_dir))
     send("batch_started", batchId=batch_id, total=len(items))
     completed = 0
     failed = 0
@@ -111,14 +135,15 @@ def main() -> int:
             send("item_stage", batchId=batch_id, itemId=current, stage=stage)
 
         try:
-            destination = export.render_clip(
-                source, info, output_dir, title, index + 1, start_ms, end_ms,
-                aspect, mode, crop_x, crop_y, crf, captions_enabled, transcript,
-                on_progress, cancelled, on_started, on_stage,
+            rendered = export.render_clip(
+                source, info, output_dir, title, first_number + index, start_ms, end_ms,
+                options, transcript, on_progress, cancelled, on_started, on_stage,
             )
             completed += 1
-            send("item_completed", batchId=batch_id, itemId=item_id, outputPath=destination,
-                 overallProgress=round((index + 1) / len(items) * 100, 1))
+            send("item_completed", batchId=batch_id, itemId=item_id,
+                 outputPath=rendered.path,
+                 overallProgress=round((index + 1) / len(items) * 100, 1),
+                 **rendered.summary())
         except export.ExportCancelled:
             send("item_cancelled", batchId=batch_id, itemId=item_id)
             cancelled.set()
