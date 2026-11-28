@@ -31,6 +31,22 @@ pub struct ExportItemRequest {
     pub title: String,
 }
 
+fn default_caption_style() -> String {
+    "bold".to_string()
+}
+
+fn default_smart_reframe() -> bool {
+    true
+}
+
+fn default_max_duration() -> f64 {
+    MAX_REEL_SECONDS
+}
+
+/// Reels are capped here as well as in the worker, so no caller can request a
+/// longer file than the hard limit allows.
+const MAX_REEL_SECONDS: f64 = 60.0;
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportRequest {
@@ -43,6 +59,12 @@ pub struct ExportRequest {
     pub crf: u8,
     pub output_dir: String,
     pub items: Vec<ExportItemRequest>,
+    #[serde(default = "default_caption_style")]
+    pub caption_style: String,
+    #[serde(default = "default_smart_reframe")]
+    pub smart_reframe: bool,
+    #[serde(default = "default_max_duration")]
+    pub max_duration_seconds: f64,
 }
 
 #[derive(Clone, Serialize)]
@@ -60,6 +82,13 @@ pub struct ActiveExport {
 }
 
 pub fn start(app: &AppHandle, state: &Arc<AppState>, request: ExportRequest) -> Result<StartExportResult, String> {
+    start_tracked(app, state, request, None)
+}
+
+/// Start a batch export and relay every renderer event to `completion`, so the
+/// automatic clipping pipeline can wait for the batch to finish.
+pub fn start_tracked(app: &AppHandle, state: &Arc<AppState>, request: ExportRequest,
+                     completion: Option<mpsc::Sender<Value>>) -> Result<StartExportResult, String> {
     if request.items.is_empty() || request.items.len() > MAX_BATCH_ITEMS {
         return Err(format!("Choose between 1 and {MAX_BATCH_ITEMS} clips to export."));
     }
@@ -117,13 +146,16 @@ pub fn start(app: &AppHandle, state: &Arc<AppState>, request: ExportRequest) -> 
         let mut database = state.database.lock().map_err(|_| "Database lock is unavailable.".to_string())?;
         database.create_exports(
             &batch_id, &request.job_id, &job.path, &aspect, &mode,
-            request.crop_x, request.crop_y, request.captions, request.crf, &rows,
+            request.crop_x, request.crop_y, request.captions, request.crf,
+            &request.caption_style, request.smart_reframe, &rows,
         )?;
     }
     launch(
         app, state, &batch_id, &job.path, &output_dir, &aspect, &mode,
         request.crop_x, request.crop_y, request.captions, request.crf,
-        &job.transcript, &rows,
+        &request.caption_style, request.smart_reframe,
+        request.max_duration_seconds.clamp(1.0, MAX_REEL_SECONDS),
+        &job.transcript, &rows, completion,
     )?;
     let exports = state.database.lock().map_err(|_| "Database lock is unavailable.".to_string())?
         .exports_for_batch(&batch_id)?;
@@ -175,7 +207,8 @@ pub fn retry(app: &AppHandle, state: &Arc<AppState>, export_id: &str) -> Result<
     launch(
         app, state, &batch_id, &job.path, &output_dir, &record.aspect, &record.mode,
         record.crop_x, record.crop_y, record.captions, record.crf,
-        &job.transcript, &[row],
+        &record.caption_style, record.smart_reframe, MAX_REEL_SECONDS,
+        &job.transcript, &[row], None,
     )?;
     let exports = state.database.lock().map_err(|_| "Database lock is unavailable.".to_string())?
         .exports_for_batch(&batch_id)?;
@@ -185,7 +218,9 @@ pub fn retry(app: &AppHandle, state: &Arc<AppState>, export_id: &str) -> Result<
 #[allow(clippy::too_many_arguments)]
 fn launch(app: &AppHandle, state: &Arc<AppState>, batch_id: &str, source_path: &str,
           output_dir: &Path, aspect: &str, mode: &str, crop_x: f64, crop_y: f64,
-          captions: bool, crf: u8, transcript: &[Value], rows: &[NewExportRow]) -> Result<(), String> {
+          captions: bool, crf: u8, caption_style: &str, smart_reframe: bool,
+          max_duration_seconds: f64, transcript: &[Value], rows: &[NewExportRow],
+          completion: Option<mpsc::Sender<Value>>) -> Result<(), String> {
     let request_dir = state.data_dir.join("export-requests");
     fs::create_dir_all(&request_dir)
         .map_err(|error| format!("Could not prepare the export request: {error}"))?;
@@ -200,6 +235,9 @@ fn launch(app: &AppHandle, state: &Arc<AppState>, batch_id: &str, source_path: &
         "cropY": crop_y,
         "crf": crf,
         "captions": captions,
+        "captionStyle": caption_style,
+        "smartReframe": smart_reframe,
+        "maxDurationSeconds": max_duration_seconds,
         "transcript": transcript,
         "items": rows.iter().map(|row| json!({
             "id": row.id,
@@ -261,7 +299,7 @@ fn launch(app: &AppHandle, state: &Arc<AppState>, batch_id: &str, source_path: &
     let thread_batch_id = batch_id.to_string();
     thread::spawn(move || {
         monitor_export(app_thread, state_thread, thread_batch_id, child, stdout, stderr,
-                       cancelling, request_path);
+                       cancelling, request_path, completion);
     });
     Ok(())
 }
@@ -301,7 +339,14 @@ pub fn cancel(state: &Arc<AppState>, batch_id: &str) -> Result<(), String> {
 
 fn monitor_export(app: AppHandle, state: Arc<AppState>, batch_id: String, mut child: Child,
                   stdout: impl Read + Send + 'static, stderr: impl Read + Send + 'static,
-                  cancelling: Arc<AtomicBool>, request_path: PathBuf) {
+                  cancelling: Arc<AtomicBool>, request_path: PathBuf,
+                  completion: Option<mpsc::Sender<Value>>) {
+    let forward = |event: Value| {
+        let _ = app.emit("export-event", event.clone());
+        if let Some(sender) = completion.as_ref() {
+            let _ = sender.send(event);
+        }
+    };
     let (sender, receiver) = mpsc::sync_channel(64);
     spawn_line_reader(stdout, sender, "export worker");
     let stderr_thread = spawn_stderr_reader(stderr);
@@ -351,7 +396,7 @@ fn monitor_export(app: AppHandle, state: Arc<AppState>, batch_id: String, mut ch
                 }
                 let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
                 terminal |= matches!(kind, "batch_completed" | "error");
-                let _ = app.emit("export-event", event);
+                forward(event);
             }
             Err(error) => {
                 invalid_message = Some(error);
@@ -395,7 +440,7 @@ fn monitor_export(app: AppHandle, state: Arc<AppState>, batch_id: String, mut ch
         } else {
             json!({"type":"error","batchId":batch_id,"message":failure})
         };
-        let _ = app.emit("export-event", event);
+        forward(event);
     }
     if let Ok(mut slot) = state.export.lock() {
         if slot.as_ref().is_some_and(|active| active.batch_id == batch_id) {
@@ -424,7 +469,30 @@ fn apply_export_event(database: &mut crate::storage::Database, event: &Value) ->
         }
         "item_completed" => {
             if let Some(path) = event.get("outputPath").and_then(Value::as_str) {
-                database.complete_export(item_id, path)?;
+                let details = crate::storage::ExportRenderDetails {
+                    framing_mode: event
+                        .get("framingMode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("center")
+                        .to_string(),
+                    framing_faces: event
+                        .get("framingFaces")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32,
+                    captions_rendered: event
+                        .get("captionsRendered")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    final_duration_ms: event.get("finalDurationMs").and_then(Value::as_u64),
+                    summary: json!({
+                        "sceneCuts": event.get("sceneCuts"),
+                        "captionCues": event.get("captionCues"),
+                        "fallbackReason": event.get("fallbackReason"),
+                        "reframeMs": event.get("reframeMs"),
+                        "trimmedAtLimit": event.get("trimmedAtLimit"),
+                    }),
+                };
+                database.complete_export(item_id, path, &details)?;
             }
         }
         "item_failed" => {

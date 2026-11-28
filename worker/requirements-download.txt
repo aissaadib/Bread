@@ -1,0 +1,16 @@
+# Optional dependency for importing a video from a URL.
+#
+# Bread ships without yt-dlp: local file import, analysis and export never need
+# it. Install this file into the same interpreter Bread uses to enable URL
+# import:
+#
+#   .venv/Scripts/python.exe -m pip install -r worker/requirements-download.txt
+#
+# yt-dlp is used only to resolve metadata and download the chosen stream. It is
+# never used for highlight detection, editing or publishing.
+#
+# yt-dlp-ejs supplies the challenge-solver scripts and needs a JavaScript
+# runtime (Deno, Node, QuickJS or Bun) on PATH. Bread enables whichever runtime
+# it finds; without one YouTube hands out media URLs that fail with HTTP 403.
+yt-dlp>=2026.11.23
+yt-dlp-ejs>=0.8.0

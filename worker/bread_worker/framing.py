@@ -132,7 +132,16 @@ def compute_layout(source_width: int, source_height: int, aspect: str, mode: str
     )
 
 
-def build_filter_graph(layout: Layout, captions_filename: str | None = None) -> str:
+def build_filter_graph(layout: Layout, captions_filename: str | None = None,
+                       crop_commands_filename: str | None = None) -> str:
+    """Build the FFmpeg filter graph for a layout.
+
+    ``crop_commands_filename`` is a ``sendcmd`` script (written by
+    :mod:`bread_worker.reframe`) that moves the crop window over time. The crop
+    filter keeps its static size and starts at 0:0; every position then comes
+    from the script, so the trajectory and the render can never disagree about
+    the crop dimensions.
+    """
     canvas_width = layout.canvas_width
     canvas_height = layout.canvas_height
     parts: list[str] = []
@@ -153,10 +162,17 @@ def build_filter_graph(layout: Layout, captions_filename: str | None = None) -> 
         )
     elif layout.mode == "crop":
         crop = layout.crop
-        parts.append(
-            f"[0:v:0]crop={crop.width}:{crop.height}:{crop.x}:{crop.y},"
-            f"scale={canvas_width}:{canvas_height}:flags=lanczos[base]"
-        )
+        if crop_commands_filename:
+            parts.append(
+                f"[0:v:0]sendcmd=f={crop_commands_filename},"
+                f"crop@breadcrop={crop.width}:{crop.height}:0:0,"
+                f"scale={canvas_width}:{canvas_height}:flags=lanczos[base]"
+            )
+        else:
+            parts.append(
+                f"[0:v:0]crop={crop.width}:{crop.height}:{crop.x}:{crop.y},"
+                f"scale={canvas_width}:{canvas_height}:flags=lanczos[base]"
+            )
     else:
         foreground = layout.foreground
         parts.append(
